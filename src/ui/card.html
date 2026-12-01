@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>DocPane Document Card</title>
+<style>
+  :root {
+    --bg: var(--color-background-primary, #ffffff);
+    --bg2: var(--color-background-secondary, #f5f7fa);
+    --bg3: var(--color-background-tertiary, #eaedf2);
+    --fg: var(--color-text-primary, #1f242d);
+    --fg2: var(--color-text-secondary, #5b6577);
+    --border: var(--color-border-primary, #d8dee9);
+    --accent: #2563eb;
+    --word: #185abd;
+    --excel: #107c41;
+    --ppt: #c43e1c;
+    --ok: var(--color-text-success, #1b7f43);
+    --danger: var(--color-text-danger, #c62828);
+    --font: var(--font-sans, "Segoe UI", system-ui, -apple-system, sans-serif);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; background: transparent; color: var(--fg);
+    font-family: var(--font); font-size: 13px;
+  }
+  .chip {
+    display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+    background: var(--bg2); border: 1px solid var(--border); border-radius: 10px;
+    transition: border-color .14s, background .14s;
+  }
+  .chip:hover { border-color: var(--accent); }
+  .main-hit {
+    display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0;
+    cursor: pointer; background: none; border: none; padding: 0; text-align: left; color: inherit; font: inherit;
+  }
+  .badge {
+    font-size: 10px; font-weight: 700; padding: 4px 7px; border-radius: 6px;
+    color: #fff; background: var(--accent); flex-shrink: 0; letter-spacing: .04em;
+  }
+  .badge.word { background: var(--word); }
+  .badge.excel { background: var(--excel); }
+  .badge.powerpoint { background: var(--ppt); }
+  .meta { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+  .name { font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sub { font-size: 11px; color: var(--fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  button.act {
+    font: inherit; font-size: 12px; font-weight: 500;
+    color: var(--fg); background: var(--bg); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 10px; cursor: pointer; white-space: nowrap;
+    transition: background .12s, border-color .12s;
+  }
+  button.act:hover:not(:disabled) { background: var(--bg3); }
+  button.act.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.act.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  button.act:disabled { opacity: .6; cursor: default; }
+  button.act.primary:disabled { background: var(--accent); color: #fff; border-color: var(--accent); opacity: .72; }
+  .status {
+    margin-top: 5px; font-size: 11px; color: var(--fg2); padding: 0 4px; display: none;
+  }
+  .status.show { display: block; }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--danger); }
+</style>
+</head>
+<body>
+<div class="chip" id="chip">
+  <button class="main-hit" id="btn-main" title="Click to open in DocPane">
+    <span class="badge" id="badge">DOCX</span>
+    <span class="meta">
+      <span class="name" id="doc-name">Loading document…</span>
+      <span class="sub" id="doc-sub"></span>
+    </span>
+  </button>
+  <div class="actions">
+    <button class="act primary" id="btn-pane" title="Open in the DocPane side pane for live co-editing">Open in DocPane</button>
+    <button class="act" id="btn-popout" title="Open in a full standalone desktop editor window with DocPane co-editing">Window</button>
+    <button class="act" id="btn-system" title="Open the original file directly in the default system app (without DocPane)">System</button>
+    <button class="act" id="btn-pdf" title="Export this document to PDF">PDF</button>
+  </div>
+</div>
+<div class="status" id="status"></div>
+<!--CARD_SCRIPT-->
+</body>
+</html>

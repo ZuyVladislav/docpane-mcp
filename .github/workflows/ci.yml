@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build single-file MCP App UI & native C++ host (MSVC /W4)
+        run: npm run build
+
+      - name: Run unit & MCP stdio protocol tests
+        run: npm test
+
+      - name: Smoke-test Windows native host probe
+        run: .\bin\office-host.exe --probe
+
+      - name: Upload built office-host.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: office-host-win64
+          path: bin/office-host.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install LibreOffice & python3-uno
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libreoffice-writer libreoffice-calc libreoffice-impress python3-uno fonts-dejavu-core
+
+      - name: Install dependencies & build UI
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build:ui
+
+      - name: Run unit & MCP stdio protocol tests
+        run: npm test
+
+      - name: Probe LibreOffice UNO host
+        run: python3 native/libreoffice-host.py --probe
+
+      - name: Run live Linux LibreOffice UNO E2E (Writer + Calc + Impress)
+        run: node tests/test_libreoffice_e2e.mjs
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies & build UI
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build:ui
+
+      - name: Run unit & MCP stdio protocol tests
+        run: npm test
+
+      - name: Smoke-test macOS JXA & Python host probes
+        run: |
+          node native/macos-office-host.mjs --probe
+          python3 native/libreoffice-host.py --probe

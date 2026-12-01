@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>DocPane — Local Desktop Document Viewer & Co-Editor</title>
+<style>
+  :root {
+    --bg: var(--color-background-primary, #ffffff);
+    --bg2: var(--color-background-secondary, #f5f7fa);
+    --bg3: var(--color-background-tertiary, #eaedf2);
+    --canvas: #e5e9f0;
+    --fg: var(--color-text-primary, #1f242d);
+    --fg2: var(--color-text-secondary, #5b6577);
+    --border: var(--color-border-primary, #d8dee9);
+    --accent: #2563eb;
+    --word: #185abd;
+    --excel: #107c41;
+    --ppt: #c43e1c;
+    --danger: var(--color-text-danger, #c62828);
+    --ok: var(--color-text-success, #1b7f43);
+    --warn: #d97706;
+    --shadow: 0 2px 10px rgba(15, 23, 42, 0.14);
+    --font: var(--font-sans, "Segoe UI", system-ui, -apple-system, sans-serif);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: var(--color-background-primary, #181a20);
+      --bg2: var(--color-background-secondary, #20232b);
+      --bg3: var(--color-background-tertiary, #2a2e38);
+      --canvas: #12141a;
+      --fg: var(--color-text-primary, #e6e9ef);
+      --fg2: var(--color-text-secondary, #9aa4b5);
+      --border: var(--color-border-primary, #323846);
+      --shadow: 0 3px 14px rgba(0, 0, 0, 0.48);
+    }
+  }
+  html[data-theme="dark"] {
+    --canvas: #12141a;
+    --shadow: 0 3px 14px rgba(0, 0, 0, 0.48);
+  }
+  html[data-theme="light"] {
+    --canvas: #e5e9f0;
+    --shadow: 0 2px 10px rgba(15, 23, 42, 0.14);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--fg); font-family: var(--font); font-size: 13px;
+  }
+  .shell { display: flex; flex-direction: column; width: 100%; height: 100%; }
+
+  /* Shared header / toolbar styles */
+  .picker-header, .preview-bar {
+    display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+    background: var(--bg2); border-bottom: 1px solid var(--border);
+    min-height: 38px; flex-shrink: 0;
+  }
+  .preview-bar { flex-wrap: nowrap; overflow: hidden; }
+  .bar-group { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .bar-grow { flex: 1; min-width: 60px; display: flex; align-items: center; gap: 6px; overflow: hidden; }
+  .bar-sep { width: 1px; height: 18px; background: var(--border); margin: 0 2px; flex-shrink: 0; }
+
+  .badge {
+    font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px;
+    color: #fff; background: var(--accent); flex-shrink: 0; letter-spacing: .03em;
+  }
+  .badge.word { background: var(--word); }
+  .badge.excel { background: var(--excel); }
+  .badge.powerpoint { background: var(--ppt); }
+  .tag-copy {
+    font-size: 10px; padding: 1px 5px; border-radius: 4px;
+    background: rgba(217, 119, 6, 0.16); color: var(--warn); flex-shrink: 0;
+  }
+  .title {
+    font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    min-width: 30px; font-size: 12.5px;
+  }
+  .page-nav {
+    display: inline-flex; align-items: center; gap: 3px; font-size: 12px; color: var(--fg2);
+  }
+  .page-input {
+    width: 38px; text-align: center; padding: 2px 4px; font-size: 12px;
+  }
+  .zoom-label {
+    min-width: 44px; text-align: center; font-size: 11.5px; color: var(--fg2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  button, input {
+    font: inherit; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); border-radius: 5px; padding: 3px 8px;
+  }
+  button { cursor: pointer; white-space: nowrap; font-size: 12px; transition: background .12s, border-color .12s; }
+  button:hover:not(:disabled) { background: var(--bg3); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.icon-btn { padding: 3px 6px; min-width: 24px; text-align: center; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 500; }
+  button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  button.primary:disabled { opacity: .65; color: #fff; }
+  button.active-btn { background: var(--bg3); border-color: var(--accent); color: var(--accent); }
+  button.danger { color: var(--danger); }
+
+  /* Search bar & popout status strip */
+  .search-bar, .popout-strip {
+    display: flex; align-items: center; gap: 6px; padding: 5px 10px;
+    background: var(--bg2); border-bottom: 1px solid var(--border);
+    font-size: 12px; flex-shrink: 0;
+  }
+  .search-bar input { flex: 1; max-width: 280px; padding: 3px 8px; font-size: 12px; }
+  .search-count { font-size: 11.5px; color: var(--fg2); font-variant-numeric: tabular-nums; min-width: 56px; }
+  .popout-strip { background: rgba(37, 99, 235, 0.08); }
+  .popout-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+  .popout-dot.dirty { background: var(--warn); }
+
+  /* Main stage */
+  .stage { flex: 1; position: relative; min-height: 120px; display: flex; flex-direction: column; overflow: hidden; }
+
+  /* Native DOM Preview Viewport (60 FPS Chromium zoom/scroll!) */
+  .preview-wrap {
+    flex: 1; position: relative; display: flex; flex-direction: column; overflow: hidden;
+    background: var(--canvas);
+  }
+  .preview-viewport {
+    flex: 1; overflow: auto; padding: 14px 16px 28px;
+    display: flex; flex-direction: column; align-items: center; gap: 14px;
+    scroll-behavior: auto;
+  }
+  .preview-state {
+    margin: auto; text-align: center; max-width: 420px; padding: 24px 20px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+    box-shadow: var(--shadow);
+  }
+  .preview-state h4 { margin: 0 0 8px; font-size: 13.5px; }
+  .preview-state p { margin: 0 0 12px; font-size: 12px; color: var(--fg2); line-height: 1.45; }
+  .spinner {
+    width: 24px; height: 24px; border: 2.5px solid var(--border); border-top-color: var(--accent);
+    border-radius: 50%; margin: 0 auto 10px; animation: spin .75s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .page-card {
+    position: relative; background: #ffffff; box-shadow: var(--shadow);
+    border-radius: 2px; overflow: hidden; flex-shrink: 0;
+    user-select: text;
+  }
+  .page-img {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    display: block; object-fit: fill; pointer-events: none; user-select: none;
+  }
+  .page-loading {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: 11.5px; color: #7b869a; background: #ffffff; pointer-events: none;
+  }
+  .page-num-pill {
+    position: absolute; right: 8px; bottom: 6px; padding: 1px 6px; border-radius: 999px;
+    background: rgba(15, 23, 42, 0.55); color: #fff; font-size: 10px;
+    pointer-events: none; opacity: 0; transition: opacity .15s;
+  }
+  .page-card:hover .page-num-pill { opacity: 1; }
+
+  .highlight-layer {
+    position: absolute; inset: 0; pointer-events: none; z-index: 2;
+  }
+  .search-hit {
+    position: absolute; background: rgba(250, 204, 21, 0.42);
+    border-radius: 2px; pointer-events: none;
+  }
+  .search-hit.current {
+    background: rgba(249, 115, 22, 0.55);
+    outline: 1.5px solid rgba(234, 88, 12, 0.9);
+  }
+
+  .text-layer {
+    position: absolute; inset: 0; z-index: 3; overflow: hidden;
+    line-height: 1; color: transparent;
+  }
+  .text-layer span {
+    position: absolute; white-space: pre; transform-origin: 0% 0%;
+    cursor: text; color: transparent;
+  }
+  .text-layer ::selection {
+    background: rgba(37, 99, 235, 0.28);
+    color: transparent;
+  }
+
+  /* Live Office docked slot & compact bottom bar */
+  .slot {
+    flex: 1; width: 100%; min-height: 100px; position: relative;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--bg); color: var(--fg2);
+  }
+  .slot-hint { text-align: center; max-width: 420px; padding: 20px; line-height: 1.5; }
+  .live-footer {
+    height: 30px; flex-shrink: 0; display: flex; align-items: center; gap: 6px;
+    padding: 0 10px; background: var(--bg2); border-top: 1px solid var(--border);
+    font-size: 11.5px; color: var(--fg2);
+  }
+  .live-footer button { padding: 2px 8px; font-size: 11.5px; }
+
+  /* File Picker */
+  .picker { flex: 1; overflow: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+  .card { background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .card h3 { margin: 0 0 8px; font-size: 12.5px; font-weight: 600; color: var(--fg); }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row input { flex: 1; padding: 6px 10px; }
+  .probes { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
+    border-radius: 999px; background: var(--bg); border: 1px solid var(--border);
+  }
+  .pill.ok { border-color: rgba(27, 127, 67, 0.45); color: var(--ok); }
+  .pill.no { opacity: .6; }
+  .file-list { display: flex; flex-direction: column; gap: 4px; }
+  .file-item {
+    display: flex; align-items: center; gap: 8px; text-align: left;
+    padding: 7px 10px; border-radius: 7px; border: 1px solid transparent; background: var(--bg);
+  }
+  .file-item:hover { border-color: var(--border); background: var(--bg3); }
+  .file-path { color: var(--fg2); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+
+  /* Bottom notification banner */
+  .banner {
+    padding: 4px 10px; font-size: 11.5px; background: var(--bg2);
+    border-top: 1px solid var(--border); display: none; align-items: center; gap: 8px;
+    flex-shrink: 0;
+  }
+  .banner.show { display: flex; }
+  .banner.error { background: rgba(198, 40, 40, 0.12); color: var(--danger); }
+  .banner.warn { background: rgba(230, 126, 34, 0.14); }
+  .banner.ok { background: rgba(27, 127, 67, 0.12); color: var(--ok); }
+  .banner button { padding: 2px 7px; font-size: 11px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Picker top bar -->
+  <header id="picker-header" class="picker-header">
+    <span class="badge">DOCPANE</span>
+    <span class="title" style="margin-right:auto;">DocPane — Local Desktop Documents</span>
+    <button id="btn-back-doc" class="primary hidden">Back to document</button>
+  </header>
+
+  <!-- Native DOM Preview toolbar -->
+  <header id="preview-bar" class="preview-bar hidden">
+    <div class="bar-grow">
+      <span id="pv-badge" class="badge word">DOCX</span>
+      <span id="pv-title" class="title">Document</span>
+      <span id="pv-copy-tag" class="tag-copy hidden" title="Temporary copy opened via host file viewer">Copy</span>
+    </div>
+
+    <div class="bar-group page-nav" id="pv-page-nav">
+      <button id="btn-prev-page" class="icon-btn" title="Previous page">‹</button>
+      <input id="page-input" class="page-input" type="text" value="1" aria-label="Current page" />
+      <span id="page-total">/ 1</span>
+      <button id="btn-next-page" class="icon-btn" title="Next page">›</button>
+    </div>
+
+    <span class="bar-sep"></span>
+
+    <div class="bar-group">
+      <button id="btn-zoom-out" class="icon-btn" title="Zoom out">−</button>
+      <span id="zoom-label" class="zoom-label">Fit</span>
+      <button id="btn-zoom-in" class="icon-btn" title="Zoom in">+</button>
+      <button id="btn-zoom-fit" class="icon-btn" title="Fit to width">↔</button>
+      <button id="btn-search-toggle" class="icon-btn" title="Find in document (Ctrl+F)">⌕</button>
+      <button id="btn-pv-refresh" class="icon-btn" title="Refresh preview">↻</button>
+    </div>
+
+    <span class="bar-sep"></span>
+
+    <div class="bar-group">
+      <button id="btn-pv-send-sel" class="hidden" title="Attach selected text to chat">Send selection</button>
+      <button id="btn-edit-live" class="primary" title="Open live desktop editor docked in this pane">Edit in Word</button>
+      <button id="btn-pv-popout" title="Open live desktop editor in a separate window">Window</button>
+      <button id="btn-pv-pdf" title="Save PDF copy next to the document">PDF</button>
+      <button id="btn-pv-files" title="Browse files">Files</button>
+    </div>
+  </header>
+
+  <!-- Document search bar -->
+  <div id="search-bar" class="search-bar hidden">
+    <input id="search-input" type="text" placeholder="Find in document… (Enter)" />
+    <span id="search-count" class="search-count"></span>
+    <button id="btn-search-prev" class="icon-btn" title="Previous match (Shift+Enter)">↑</button>
+    <button id="btn-search-next" class="icon-btn" title="Next match (Enter)">↓</button>
+    <button id="btn-search-close" class="icon-btn" title="Close search (Esc)">×</button>
+  </div>
+
+  <!-- Strip shown over DOM Preview when the same document is live in a Popout Office window -->
+  <div id="popout-strip" class="popout-strip hidden">
+    <span id="popout-dot" class="popout-dot"></span>
+    <span id="popout-label" style="margin-right:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Editing in desktop window</span>
+    <button id="btn-popout-dock">Dock here</button>
+    <button id="btn-popout-save">Save</button>
+    <button id="btn-popout-refresh">Refresh preview</button>
+  </div>
+
+  <main class="stage">
+    <!-- Native DOM Preview viewport -->
+    <section id="preview-wrap" class="preview-wrap hidden">
+      <div id="preview-viewport" class="preview-viewport" tabindex="0"></div>
+    </section>
+
+    <!-- Live Desktop Office slot -->
+    <div id="office-slot" class="slot hidden" role="region" aria-label="DocPane live editor viewport">
+      <div id="slot-hint" class="slot-hint">
+        <strong id="slot-title">DocPane</strong>
+        <p id="slot-desc">Move cursor here or click "Dock here" to align the desktop editor over this pane.</p>
+        <div style="display:flex;gap:8px;justify-content:center;margin-top:10px;flex-wrap:wrap;">
+          <button id="btn-redock" class="primary">Dock here</button>
+          <button id="btn-slot-preview">Back to Preview</button>
+          <button id="btn-slot-popout">Separate window</button>
+          <button id="btn-slot-files">Files</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Compact bottom control bar shown only during Live Docked mode (0px top chrome above Ribbon!) -->
+    <footer id="live-footer" class="live-footer hidden">
+      <button id="btn-live-preview">← Preview</button>
+      <span id="live-footer-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-right:auto;">Live desktop editor</span>
+      <button id="btn-live-save">Save</button>
+      <button id="btn-live-popout">Window</button>
+      <button id="btn-live-close" class="danger">Close</button>
+    </footer>
+
+    <!-- File Picker -->
+    <section id="picker" class="picker">
+      <div class="card hidden" id="viewer-fallback-card">
+        <h3>Resolve Opened File</h3>
+        <p id="viewer-fallback-reason" style="margin:0 0 8px;font-size:12px;color:var(--fg2);"></p>
+        <div id="viewer-fallback-list" class="file-list"></div>
+      </div>
+
+      <div class="card">
+        <h3>Open Local Document (.docx, .doc, .xlsx, .pptx)</h3>
+        <form id="open-form" class="row">
+          <input id="path-input" type="text" placeholder="C:\path\to\document.docx (.doc, .xlsx, .pptx)" />
+          <button type="submit" class="primary">Preview</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3>Detected Local Desktop Editors</h3>
+        <div id="probes" class="probes">Checking installed desktop editors…</div>
+      </div>
+
+      <div class="card" id="recent-card">
+        <h3>Recent Documents</h3>
+        <div id="recent-list" class="file-list"></div>
+      </div>
+
+      <div class="card" id="workspace-card">
+        <h3>Workspace Documents</h3>
+        <div id="workspace-list" class="file-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="banner" class="banner" role="status">
+    <span id="banner-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+    <span id="banner-actions" style="margin-left:auto;display:flex;gap:5px;flex-shrink:0;"></span>
+  </div>
+</div>
+<!--APP_SCRIPT-->
+</body>
+</html>

@@ -1,0 +1,33 @@
+{
+  "name": "docpane-mcp",
+  "displayName": "DocPane (DOCX · XLSX · PPTX)",
+  "version": "0.5.0",
+  "description": "Cross-platform MCP App file viewer and live desktop editor bridge for local .docx, .doc, .xlsx, and .pptx documents.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Vladislav Zyuzin",
+    "url": "https://github.com/ZuyVladislav"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ZuyVladislav/docpane-mcp"
+  },
+  "homepage": "https://github.com/ZuyVladislav/docpane-mcp",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp-app",
+    "docx",
+    "xlsx",
+    "pptx",
+    "desktop-bridge",
+    "com-automation",
+    "windows",
+    "side-pane"
+  ],
+  "suggestedPrompts": [
+    "Open my .docx report in DocPane",
+    "Read the selected text in DocPane and tighten the wording",
+    "Open budget.xlsx in DocPane, inspect the active sheet, and add a SUM formula",
+    "Export the open DocPane document to PDF"
+  ]
+}

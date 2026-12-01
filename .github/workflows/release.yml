@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies & build
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm test
+          .\bin\office-host.exe --probe
+
+      - name: Package Windows win64 bundle
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v0.5.0-dev' }
+          $stage = Join-Path $env:RUNNER_TEMP "docpane-mcp-$tag-win64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          foreach ($item in @('assets', 'bin', 'dist', 'native', 'sidecars', 'src', 'LICENSE', 'README.txt', 'mcp_config.json', 'package.json', 'package-lock.json', 'plugin.json')) {
+            if (Test-Path $item) { Copy-Item -Recurse -Force $item (Join-Path $stage $item) }
+          }
+          Push-Location $stage
+          npm ci --omit=dev --no-audit --no-fund
+          Pop-Location
+
+          $outDir = Join-Path $PWD 'release-artifacts'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Compress-Archive -Path "$stage\*" -DestinationPath (Join-Path $outDir "docpane-mcp-$tag-win64.zip") -Force
+          Copy-Item -Force 'bin\office-host.exe' (Join-Path $outDir 'office-host-win64.exe')
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-win64
+          path: release-artifacts/*
+
+  build-unix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies, build UI & test
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build:ui
+          npm test
+
+      - name: Package Linux / macOS universal bundle
+        run: |
+          TAG="${GITHUB_REF_NAME:-v0.5.0-dev}"
+          STAGE="$RUNNER_TEMP/docpane-mcp-${TAG}-linux-macos"
+          mkdir -p "$STAGE" release-artifacts
+          cp -r assets dist native sidecars src LICENSE README.txt mcp_config.json package.json package-lock.json plugin.json "$STAGE/"
+          (cd "$STAGE" && npm ci --omit=dev --no-audit --no-fund)
+          tar -czf "release-artifacts/docpane-mcp-${TAG}-linux-macos.tar.gz" -C "$STAGE" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-unix
+          path: release-artifacts/*
+
+  publish:
+    needs: [build-win64, build-unix]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd all-artifacts
+          sha256sum docpane-mcp-* office-host-win64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: all-artifacts/*
