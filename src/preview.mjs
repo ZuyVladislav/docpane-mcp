@@ -13,8 +13,8 @@ const PDF_RENDERER_SCRIPT = path.join(__dirname, 'pdf-renderer.py');
 
 const MAX_PREVIEW_FILE_BYTES = 100 * 1024 * 1024;
 const PREVIEW_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const WORKER_IDLE_MS = 15 * 60 * 1000;
-const EXPORT_DAEMON_IDLE_MS = 10 * 60 * 1000;
+const WORKER_IDLE_MS = 5 * 60 * 1000;
+const EXPORT_DAEMON_IDLE_MS = 3 * 60 * 1000;
 const PARTIAL_MIN_FILE_BYTES = 50 * 1024;
 const ALLOWED_DPIS = [96, 120, 150, 200, 240];
 
