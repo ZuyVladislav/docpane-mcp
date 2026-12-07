@@ -205,8 +205,17 @@ export class OfficeBroker {
       const p = typeof c === 'string' ? c : c?.path;
       if (p) candidates.push(p);
     }
-    for (const m of this.findByName(fileName)) {
-      candidates.push(m.path);
+    const targetLower = path.basename(String(fileName || '')).trim().toLowerCase();
+    if (targetLower) {
+      for (const item of (this.knownPaths.get(targetLower) || [])) {
+        if (item?.path) candidates.push(item.path);
+      }
+      if (this.active && path.basename(this.active.source).toLowerCase() === targetLower) {
+        candidates.push(this.active.source);
+      }
+      for (const p of this.recent) {
+        if (path.basename(p).toLowerCase() === targetLower) candidates.push(p);
+      }
     }
     for (const cand of candidates) {
       const resolved = path.resolve(cand);
@@ -226,6 +235,10 @@ export class OfficeBroker {
     }
     const preview = await this.preview.prepareUploadedBlob(fileName, buffer, { waitReadyMs });
     return { ...preview, matchedFromDisk: false, bridge: this.publicBridgeInfo() };
+  }
+
+  warmup() {
+    this.preview?.warmup();
   }
 
   async previewFile(filePath, { waitReadyMs = 4500, force = false, live = false } = {}) {

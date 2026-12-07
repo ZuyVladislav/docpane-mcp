@@ -4800,12 +4800,21 @@ static int runHeadlessPdfExport() {
                     missing(),                      // DocumentDirection
                     CComVariant(true),              // NoEncodingDialog
                 }));
-                try { callCom(doc, L"Repaginate", DISPATCH_METHOD); } catch (...) {}
                 callCom(doc, L"ExportAsFixedFormat", DISPATCH_METHOD, {
                     CComVariant(outputPath.c_str()),
                     CComVariant(17L),   // wdExportFormatPDF
                     CComVariant(false), // OpenAfterExport
                     CComVariant(1L),    // wdExportOptimizeForOnScreen
+                    CComVariant(0L),    // wdExportAllDocument
+                    CComVariant(1L),    // From
+                    CComVariant(1L),    // To
+                    CComVariant(0L),    // wdExportDocumentContent
+                    CComVariant(false), // IncludeDocProps
+                    CComVariant(false), // KeepIRM
+                    CComVariant(0L),    // wdExportCreateNoBookmarks
+                    CComVariant(false), // DocStructureTags = false (faster export)
+                    CComVariant(false), // BitmapMissingFonts
+                    CComVariant(false), // UseISO19005_1
                 });
             } catch (...) {
                 if (doc) { try { callCom(doc, L"Close", DISPATCH_METHOD, { CComVariant(0L) }); } catch (...) {} }
@@ -4900,6 +4909,256 @@ static int runHeadlessPdfExport() {
     }
 }
 
+// Persistent warm Office COM PDF-export daemon (zero cold-start across previews, progressive 2-phase Word export)
+
+static int runExportDaemon() {
+    const ULONGLONG bootAt = GetTickCount64();
+    bool oleInit = false;
+    CComPtr<IDispatch> app;
+    CComPtr<IDispatch> collection;
+    try {
+        const auto rawKind = getEnvOptional(L"DOCPANE_EXPORT_KIND");
+        if (rawKind == L"word") kind = OfficeKind::Word;
+        else if (rawKind == L"excel") kind = OfficeKind::Excel;
+        else throw std::runtime_error("Export daemon supports word or excel, got: " + utf8(rawKind));
+
+        checkHr(OleInitialize(nullptr), "OLE initialization");
+        oleInit = true;
+
+        const wchar_t* progId = (kind == OfficeKind::Word) ? L"Word.Application" : L"Excel.Application";
+        CLSID clsid = {};
+        checkHr(CLSIDFromProgID(progId, &clsid), "ProgID lookup");
+        checkHr(
+            CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER, IID_IDispatch, reinterpret_cast<void**>(&app)),
+            "Create Office COM server"
+        );
+
+        if (kind == OfficeKind::Word) {
+            try { callCom(app, L"Visible", DISPATCH_PROPERTYPUT, { CComVariant(false) }); } catch (...) {}
+            try { callCom(app, L"DisplayAlerts", DISPATCH_PROPERTYPUT, { CComVariant(0L) }); } catch (...) {}
+            try { callCom(app, L"ScreenUpdating", DISPATCH_PROPERTYPUT, { CComVariant(false) }); } catch (...) {}
+            try { callCom(app, L"AutomationSecurity", DISPATCH_PROPERTYPUT, { CComVariant(3L) }); } catch (...) {}
+            try {
+                auto opts = toDispatch(callCom(app, L"Options", DISPATCH_PROPERTYGET));
+                try { callCom(opts, L"UpdateLinksAtOpen", DISPATCH_PROPERTYPUT, { CComVariant(false) }); } catch (...) {}
+                try { callCom(opts, L"SaveNormalPrompt", DISPATCH_PROPERTYPUT, { CComVariant(false) }); } catch (...) {}
+                try { callCom(opts, L"CheckSpellingAsYouType", DISPATCH_PROPERTYPUT, { CComVariant(false) }); } catch (...) {}
+                try { callCom(opts, L"CheckGrammarAsYouType", DISPATCH_PROPERTYPUT, { CComVariant(false) }); } catch (...) {}
+            } catch (...) {}
+            collection = toDispatch(callCom(app, L"Documents", DISPATCH_PROPERTYGET));
+        } else {
+            try { callCom(app, L"Visible", DISPATCH_PROPERTYPUT, { CComVariant(false) }); } catch (...) {}
+            try { callCom(app, L"DisplayAlerts", DISPATCH_PROPERTYPUT, { CComVariant(false) }); } catch (...) {}
+            try { callCom(app, L"ScreenUpdating", DISPATCH_PROPERTYPUT, { CComVariant(false) }); } catch (...) {}
+            try { callCom(app, L"EnableEvents", DISPATCH_PROPERTYPUT, { CComVariant(false) }); } catch (...) {}
+            try { callCom(app, L"AutomationSecurity", DISPATCH_PROPERTYPUT, { CComVariant(3L) }); } catch (...) {}
+            collection = toDispatch(callCom(app, L"Workbooks", DISPATCH_PROPERTYGET));
+        }
+
+        const ULONGLONG bootMs = GetTickCount64() - bootAt;
+        emit("{\"ready\":true,\"kind\":" + quote(utf8(rawKind)) + ",\"ms\":" + std::to_string(bootMs) + "}");
+
+        auto missing = []() { return CComVariant(DISP_E_PARAMNOTFOUND, VT_ERROR); };
+        auto fileNonEmpty = [](const std::wstring& p) {
+            WIN32_FILE_ATTRIBUTE_DATA fad = {};
+            return GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad) &&
+                   (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 0);
+        };
+
+        HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+        char buffer[4096];
+        DWORD read = 0;
+        std::string line;
+        bool running = true;
+
+        auto processLine = [&](const std::string& raw) {
+            std::istringstream ss(raw);
+            std::vector<std::string> tok;
+            std::string part;
+            while (ss >> part) tok.push_back(part);
+            if (tok.size() < 2) return;
+            const std::string& cmd = tok[0];
+            const std::string& id = tok[1];
+
+            if (cmd == "ping") {
+                emit("{\"id\":" + quote(id) + ",\"ok\":true,\"pong\":true}");
+                return;
+            }
+            if (cmd == "quit") {
+                emit("{\"id\":" + quote(id) + ",\"ok\":true}");
+                running = false;
+                return;
+            }
+            if (cmd == "export" && tok.size() >= 4) {
+                const ULONGLONG t0 = GetTickCount64();
+                try {
+                    const std::wstring inputPath = canonicalPath(unhex(tok[2]));
+                    const std::wstring outputPath = canonicalPath(unhex(tok[3]));
+                    std::wstring partialPath;
+                    long partialTo = 0;
+                    if (tok.size() >= 6 && tok[4] != "-" && !tok[4].empty()) {
+                        partialPath = canonicalPath(unhex(tok[4]));
+                        partialTo = std::max(0L, std::min(10L, std::stol(tok[5])));
+                    }
+                    if (GetFileAttributesW(inputPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                        throw std::runtime_error("Input file not found");
+                    }
+
+                    if (kind == OfficeKind::Word) {
+                        CComPtr<IDispatch> doc = toDispatch(callCom(collection, L"Open", DISPATCH_METHOD, {
+                            CComVariant(inputPath.c_str()), // FileName
+                            CComVariant(false),             // ConfirmConversions
+                            CComVariant(true),              // ReadOnly
+                            CComVariant(false),             // AddToRecentFiles
+                            missing(),                      // PasswordDocument
+                            missing(),                      // PasswordTemplate
+                            CComVariant(false),             // Revert
+                            missing(),                      // WritePasswordDocument
+                            missing(),                      // WritePasswordTemplate
+                            missing(),                      // Format
+                            missing(),                      // Encoding
+                            CComVariant(false),             // Visible
+                            CComVariant(false),             // OpenAndRepair
+                            missing(),                      // DocumentDirection
+                            CComVariant(true),              // NoEncodingDialog
+                        }));
+                        try {
+                            if (partialTo > 0 && !partialPath.empty()) {
+                                const std::wstring pTmp = partialPath + L".tmp.pdf";
+                                DeleteFileW(pTmp.c_str());
+                                try {
+                                    callCom(doc, L"ExportAsFixedFormat", DISPATCH_METHOD, {
+                                        CComVariant(pTmp.c_str()),
+                                        CComVariant(17L),       // wdExportFormatPDF
+                                        CComVariant(false),     // OpenAfterExport
+                                        CComVariant(1L),        // wdExportOptimizeForOnScreen
+                                        CComVariant(3L),        // wdExportFromTo
+                                        CComVariant(1L),        // From
+                                        CComVariant(partialTo), // To
+                                        CComVariant(0L),        // wdExportDocumentContent
+                                        CComVariant(false),     // IncludeDocProps
+                                        CComVariant(false),     // KeepIRM
+                                        CComVariant(0L),        // wdExportCreateNoBookmarks
+                                        CComVariant(false),     // DocStructureTags = false
+                                        CComVariant(false),     // BitmapMissingFonts
+                                        CComVariant(false),     // UseISO19005_1
+                                    });
+                                    if (fileNonEmpty(pTmp) && MoveFileExW(pTmp.c_str(), partialPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                                        emit("{\"id\":" + quote(id) + ",\"partial\":true,\"pdf\":" + quote(utf8(partialPath)) +
+                                             ",\"ms\":" + std::to_string(GetTickCount64() - t0) + "}");
+                                    } else {
+                                        DeleteFileW(pTmp.c_str());
+                                    }
+                                } catch (...) {
+                                    DeleteFileW(pTmp.c_str());
+                                }
+                            }
+                            const std::wstring outTmp = outputPath + L".tmp.pdf";
+                            DeleteFileW(outTmp.c_str());
+                            callCom(doc, L"ExportAsFixedFormat", DISPATCH_METHOD, {
+                                CComVariant(outTmp.c_str()),
+                                CComVariant(17L),   // wdExportFormatPDF
+                                CComVariant(false), // OpenAfterExport
+                                CComVariant(1L),    // wdExportOptimizeForOnScreen
+                                CComVariant(0L),    // wdExportAllDocument
+                                CComVariant(1L),    // From
+                                CComVariant(1L),    // To
+                                CComVariant(0L),    // wdExportDocumentContent
+                                CComVariant(false), // IncludeDocProps
+                                CComVariant(false), // KeepIRM
+                                CComVariant(0L),    // wdExportCreateNoBookmarks
+                                CComVariant(false), // DocStructureTags = false
+                                CComVariant(false), // BitmapMissingFonts
+                                CComVariant(false), // UseISO19005_1
+                            });
+                            if (!fileNonEmpty(outTmp) || !MoveFileExW(outTmp.c_str(), outputPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                                DeleteFileW(outTmp.c_str());
+                                throw std::runtime_error("Word PDF export produced an empty file");
+                            }
+                        } catch (...) {
+                            try { callCom(doc, L"Close", DISPATCH_METHOD, { CComVariant(0L) }); } catch (...) {}
+                            throw;
+                        }
+                        try { callCom(doc, L"Close", DISPATCH_METHOD, { CComVariant(0L) }); } catch (...) {}
+                    } else {
+                        CComPtr<IDispatch> wb = toDispatch(callCom(collection, L"Open", DISPATCH_METHOD, {
+                            CComVariant(inputPath.c_str()),
+                            CComVariant(0L),   // UpdateLinks = never
+                            CComVariant(true), // ReadOnly
+                        }));
+                        const std::wstring outTmp = outputPath + L".tmp.pdf";
+                        DeleteFileW(outTmp.c_str());
+                        try {
+                            callCom(wb, L"ExportAsFixedFormat", DISPATCH_METHOD, {
+                                CComVariant(0L), // xlTypePDF
+                                CComVariant(outTmp.c_str()),
+                            });
+                            if (!fileNonEmpty(outTmp) || !MoveFileExW(outTmp.c_str(), outputPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                                DeleteFileW(outTmp.c_str());
+                                throw std::runtime_error("Excel PDF export produced an empty file");
+                            }
+                        } catch (...) {
+                            try { callCom(wb, L"Close", DISPATCH_METHOD, { CComVariant(false) }); } catch (...) {}
+                            throw;
+                        }
+                        try { callCom(wb, L"Close", DISPATCH_METHOD, { CComVariant(false) }); } catch (...) {}
+                    }
+
+                    emit("{\"id\":" + quote(id) + ",\"ok\":true,\"pdf\":" + quote(utf8(outputPath)) +
+                         ",\"ms\":" + std::to_string(GetTickCount64() - t0) + "}");
+                } catch (const std::exception& e) {
+                    const std::string errStr = e.what();
+                    const bool rpcDead = (errStr.find("800706ba") != std::string::npos || errStr.find("80010108") != std::string::npos);
+                    emit("{\"id\":" + quote(id) + ",\"ok\":false,\"fatal\":" + (rpcDead ? "true" : "false") +
+                         ",\"error\":" + quote(errStr) + "}");
+                    if (rpcDead) running = false;
+                }
+                return;
+            }
+            emit("{\"id\":" + quote(id) + ",\"ok\":false,\"error\":\"Unknown daemon command\"}");
+        };
+
+        while (running && ReadFile(input, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+            for (DWORD i = 0; i < read && running; ++i) {
+                char ch = buffer[i];
+                if (ch == '\n') {
+                    if (!line.empty()) processLine(line);
+                    line.clear();
+                } else if (ch != '\r') {
+                    line += ch;
+                    if (line.size() > 2000000) {
+                        line.clear();
+                    }
+                }
+            }
+        }
+
+        collection.Release();
+        if (app) {
+            if (kind == OfficeKind::Word) {
+                try { callCom(app, L"Quit", DISPATCH_METHOD, { CComVariant(0L) }); } catch (...) {}
+            } else {
+                try { callCom(app, L"Quit", DISPATCH_METHOD); } catch (...) {}
+            }
+            app.Release();
+        }
+        if (oleInit) OleUninitialize();
+        return 0;
+    } catch (const std::exception& e) {
+        emit("{\"ready\":false,\"error\":" + quote(e.what()) + "}");
+        collection.Release();
+        if (app) {
+            try {
+                if (kind == OfficeKind::Word) callCom(app, L"Quit", DISPATCH_METHOD, { CComVariant(0L) });
+                else callCom(app, L"Quit", DISPATCH_METHOD);
+            } catch (...) {}
+            app.Release();
+        }
+        if (oleInit) OleUninitialize();
+        return 1;
+    }
+}
+
 // Entry point
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmdLine, int) {
@@ -4914,6 +5173,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmdLine, int) {
     }
     if (cmdLine && std::wstring(cmdLine).find(L"--export-pdf") != std::wstring::npos) {
         return runHeadlessPdfExport();
+    }
+    if (cmdLine && std::wstring(cmdLine).find(L"--export-daemon") != std::wstring::npos) {
+        return runExportDaemon();
     }
 
     int exitCode = 1;

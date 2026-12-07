@@ -85,6 +85,9 @@ export function createDocPaneServer({ dataDir, brokerOptions = {} } = {}) {
         name.includes('claude-ai')
       );
       broker.setClientSupportsUi(hasUiCap);
+      if (hasUiCap) {
+        broker.warmup();
+      }
     } catch {}
   };
 

@@ -12,6 +12,7 @@ test('MCP stdio server exposes SEP-1865 UI resource, entrypoints, and app-only v
     command: process.execPath,
     args: [path.resolve('src/server.mjs'), `--data-dir=${tmp}`],
     cwd: process.cwd(),
+    env: { ...process.env, DOCPANE_NO_WARMUP: '1' },
   });
   const client = new Client({ name: 'test-client', version: '0.1.0' });
 
@@ -150,6 +151,7 @@ test('Antigravity sidecar pane proxies authenticated UI calls to the MCP bridge'
     command: process.execPath,
     args: [path.resolve('src/server.mjs'), `--data-dir=${tmp}`],
     cwd: process.cwd(),
+    env: { ...process.env, DOCPANE_NO_WARMUP: '1' },
   });
   const client = new Client({ name: 'test-sidecar-client', version: '0.1.0' });
   const { createSidecarServer } = await import('../sidecars/pane/server.mjs');

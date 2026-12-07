@@ -103,8 +103,9 @@ let previewPollTimer = null;
 let zoomMode = 'fit'; // 'fit' | 'custom'
 let zoomScale = 1.0;
 let currentPage = 1;
-let renderedPreviewKey = '';
-const pageNodes = new Map(); // pageNum -> { card, img, loading, textLayer, highlightLayer, meta, loadedDpi, loadingDpi, textLoaded, textLoading }
+let renderedPreviewId = '';
+let renderedPreviewCount = 0;
+const pageNodes = new Map(); // pageNum -> { card, img, loading, textLayer, highlightLayer, pill, meta, loadedDpi, loadingDpi, textLoaded, textLoading }
 const visiblePages = new Set();
 let pageIo = null;
 let dpiRefreshTimer = null;
@@ -397,6 +398,10 @@ function clearPreviewPolling() {
   }
 }
 
+function isPreviewViewable() {
+  return Boolean(preview && (preview.status === 'ready' || preview.status === 'partial'));
+}
+
 function resetPreviewDom() {
   if (pageIo) {
     pageIo.disconnect();
@@ -404,7 +409,8 @@ function resetPreviewDom() {
   }
   pageNodes.clear();
   visiblePages.clear();
-  renderedPreviewKey = '';
+  renderedPreviewId = '';
+  renderedPreviewCount = 0;
   el.previewViewport.innerHTML = '';
 }
 
@@ -435,7 +441,7 @@ function desiredDpiForPage(node) {
 }
 
 function loadPageImage(pageNum, forceDpi = null) {
-  if (!preview || preview.status !== 'ready') return;
+  if (!isPreviewViewable()) return;
   const node = pageNodes.get(pageNum);
   if (!node) return;
   const dpi = forceDpi || desiredDpiForPage(node);
@@ -503,7 +509,7 @@ function fitTextLayerScale(node) {
 }
 
 async function loadPageText(pageNum) {
-  if (!preview || preview.status !== 'ready' || !preview.hasTextLayer) return;
+  if (!isPreviewViewable() || !preview.hasTextLayer) return;
   const node = pageNodes.get(pageNum);
   if (!node || node.textLoaded || node.textLoading) return;
   const url = buildApiUrl(`/preview/${encodeURIComponent(preview.previewId)}/text/${pageNum}`);
@@ -562,22 +568,57 @@ function layoutPreviewPages({ refreshDpi = false } = {}) {
 }
 
 function buildPreviewPages() {
-  if (!preview || preview.status !== 'ready') return;
-  const key = `${preview.previewId}:${preview.pageCount}`;
-  if (renderedPreviewKey === key) {
-    layoutPreviewPages();
-    return;
-  }
-  resetPreviewDom();
-  renderedPreviewKey = key;
-
+  if (!isPreviewViewable()) return;
   const pages = Array.isArray(preview.pages) && preview.pages.length
     ? preview.pages
     : Array.from({ length: preview.pageCount || 1 }, (_, i) => ({ page: i + 1, widthPt: 595.28, heightPt: 841.89 }));
 
+  const canAppend = Boolean(
+    renderedPreviewId === preview.previewId &&
+    pageNodes.size > 0 &&
+    pages.length >= renderedPreviewCount
+  );
+
+  if (canAppend && pages.length === renderedPreviewCount) {
+    for (const [pNum, node] of pageNodes) {
+      if (node.pill) node.pill.textContent = preview.status === 'partial' ? `${pNum} / ${pages.length}…` : `${pNum} / ${pages.length}`;
+    }
+    layoutPreviewPages();
+    updatePageCounter();
+    return;
+  }
+
+  if (!canAppend) {
+    resetPreviewDom();
+    renderedPreviewId = preview.previewId;
+    pageIo = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const p = Number(entry.target.dataset.page || '0');
+        if (!p) continue;
+        if (entry.isIntersecting) {
+          visiblePages.add(p);
+          loadPageImage(p);
+          void loadPageText(p);
+          if (p > 1) loadPageImage(p - 1);
+          if (p < pageNodes.size) loadPageImage(p + 1);
+        } else {
+          visiblePages.delete(p);
+        }
+      }
+    }, { root: el.previewViewport, rootMargin: '450px 0px', threshold: 0.01 });
+  }
+
+  renderedPreviewCount = pages.length;
   const frag = document.createDocumentFragment();
+  const newlyAdded = [];
   for (const meta of pages) {
     const pageNum = Number(meta.page);
+    const existing = pageNodes.get(pageNum);
+    if (existing) {
+      existing.meta = meta;
+      if (existing.pill) existing.pill.textContent = preview.status === 'partial' ? `${pageNum} / ${pages.length}…` : `${pageNum} / ${pages.length}`;
+      continue;
+    }
     const { width, height } = computePageSize(meta);
 
     const card = document.createElement('div');
@@ -604,48 +645,40 @@ function buildPreviewPages() {
 
     const pill = document.createElement('span');
     pill.className = 'page-num-pill';
-    pill.textContent = `${pageNum} / ${pages.length}`;
+    pill.textContent = preview.status === 'partial' ? `${pageNum} / ${pages.length}…` : `${pageNum} / ${pages.length}`;
 
     card.append(img, loading, highlightLayer, textLayer, pill);
     frag.appendChild(card);
 
-    pageNodes.set(pageNum, {
-      card, img, loading, highlightLayer, textLayer, meta,
+    const node = {
+      card, img, loading, highlightLayer, textLayer, pill, meta,
       loadedDpi: 0, loadingDpi: 0, textLoaded: false, textLoading: false,
-    });
+    };
+    pageNodes.set(pageNum, node);
+    newlyAdded.push(node);
   }
-  el.previewViewport.appendChild(frag);
-
-  pageIo = new IntersectionObserver((entries) => {
-    for (const entry of entries) {
-      const p = Number(entry.target.dataset.page || '0');
-      if (!p) continue;
-      if (entry.isIntersecting) {
-        visiblePages.add(p);
-        loadPageImage(p);
-        void loadPageText(p);
-        // Pre-warm immediate neighbors for seamless scrolling
-        if (p > 1) loadPageImage(p - 1);
-        if (p < pages.length) loadPageImage(p + 1);
-      } else {
-        visiblePages.delete(p);
-      }
+  if (newlyAdded.length) {
+    el.previewViewport.appendChild(frag);
+    for (const node of newlyAdded) {
+      pageIo.observe(node.card);
     }
-  }, { root: el.previewViewport, rootMargin: '450px 0px', threshold: 0.01 });
-
-  for (const [, node] of pageNodes) {
-    pageIo.observe(node.card);
   }
-  // Eagerly kick off page 1 so first paint happens immediately without waiting for IO callback
-  loadPageImage(1);
-  void loadPageText(1);
+  // Eagerly kick off page 1 at 150 DPI (guaranteed cache hit from server-side pre-warm!)
+  const p1 = pageNodes.get(1);
+  if (p1 && p1.img.dataset.loaded !== '1') {
+    loadPageImage(1, 150);
+    void loadPageText(1);
+  }
+  if (pageNodes.has(2) && visiblePages.has(1)) {
+    loadPageImage(2);
+  }
   renderSearchHighlights();
   updatePageCounter();
 }
 
 function updatePageCounter() {
   const total = preview?.pageCount || 1;
-  el.pageTotal.textContent = `/ ${total}`;
+  el.pageTotal.textContent = preview?.status === 'partial' ? `/ ${total}…` : `/ ${total}`;
   if (document.activeElement !== el.pageInput) {
     el.pageInput.value = String(Math.max(1, Math.min(total, currentPage)));
   }
@@ -799,7 +832,7 @@ function renderPreviewStage() {
     el.popoutLabel.textContent = `Editing in ${appLabelForKind(state.kind)} window${state.dirty ? ' (unsaved changes)' : ''}`;
   }
 
-  if (preview.status === 'ready') {
+  if (isPreviewViewable()) {
     el.pvPageNav.classList.remove('hidden');
     buildPreviewPages();
   } else if (preview.status === 'error') {
@@ -835,24 +868,26 @@ function renderPreviewStage() {
 
 function schedulePreviewPoll() {
   clearPreviewPolling();
-  if (!preview || preview.status !== 'rendering' || !preview.previewId) return;
+  if (!preview || (preview.status !== 'rendering' && preview.status !== 'partial') || !preview.previewId) return;
   const targetId = preview.previewId;
   previewPollTimer = setTimeout(async () => {
-    if (!preview || preview.previewId !== targetId || preview.status !== 'rendering') return;
+    if (!preview || preview.previewId !== targetId || (preview.status !== 'rendering' && preview.status !== 'partial')) return;
     try {
       const next = await callTool('docpane_ui_preview_status', { preview_id: targetId });
       if (!preview || preview.previewId !== targetId) return;
       preview = { ...preview, ...next };
       render();
-      if (preview.status === 'rendering') schedulePreviewPoll();
+      if (preview.status === 'rendering' || preview.status === 'partial') schedulePreviewPoll();
     } catch (err) {
       if (preview && preview.previewId === targetId) {
-        preview.status = 'error';
-        preview.error = err.message;
-        render();
+        if (preview.status === 'rendering') {
+          preview.status = 'error';
+          preview.error = err.message;
+          render();
+        }
       }
     }
-  }, 450);
+  }, 250);
 }
 
 async function openPreview(filePath, { force = false, live = false } = {}) {
@@ -903,7 +938,7 @@ async function openPreview(filePath, { force = false, live = false } = {}) {
     preview = { ...preview, ...res };
     if (preview.path) lastFilePath = preview.path;
     render();
-    if (preview.status === 'rendering') {
+    if (preview.status === 'rendering' || preview.status === 'partial') {
       schedulePreviewPoll();
     }
   } catch (err) {
@@ -946,7 +981,7 @@ async function openUploadedBlobPreview(name, base64, candidatePaths = []) {
   try {
     let res;
     const directUrl = buildApiUrl('/upload-blob');
-    if (directUrl && base64.length > 500000) {
+    if (directUrl && base64.length > 65536) {
       const resp = await fetch(directUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -967,7 +1002,7 @@ async function openUploadedBlobPreview(name, base64, candidatePaths = []) {
     preview = { ...preview, ...res };
     if (preview.path) lastFilePath = preview.path;
     render();
-    if (preview.status === 'rendering') {
+    if (preview.status === 'rendering' || preview.status === 'partial') {
       schedulePreviewPoll();
     }
   } catch (err) {
@@ -1468,7 +1503,7 @@ document.addEventListener('selectionchange', () => {
 });
 
 const previewResizeObs = new ResizeObserver(() => {
-  if (viewMode === 'preview' && preview?.status === 'ready') {
+  if (viewMode === 'preview' && isPreviewViewable()) {
     layoutPreviewPages({ refreshDpi: true });
   }
 });
@@ -1508,7 +1543,7 @@ function onZoomChanged(nextDpr) {
   lastKnownDpr = nextDpr;
   lastPointerOrigin = null;
   zoomSettlingUntil = Date.now() + 130;
-  if (viewMode === 'preview' && preview?.status === 'ready') {
+  if (viewMode === 'preview' && isPreviewViewable()) {
     layoutPreviewPages({ refreshDpi: true });
     return;
   }

@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import cp from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getFormat, SUPPORTED_EXTENSIONS } from './formats.mjs';
+import { encodeUtf16Hex } from './native-client.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -12,7 +13,9 @@ const PDF_RENDERER_SCRIPT = path.join(__dirname, 'pdf-renderer.py');
 
 const MAX_PREVIEW_FILE_BYTES = 100 * 1024 * 1024;
 const PREVIEW_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const WORKER_IDLE_MS = 90 * 1000;
+const WORKER_IDLE_MS = 15 * 60 * 1000;
+const EXPORT_DAEMON_IDLE_MS = 10 * 60 * 1000;
+const PARTIAL_MIN_FILE_BYTES = 50 * 1024;
 const ALLOWED_DPIS = [96, 120, 150, 200, 240];
 
 function sha256(input) {
@@ -82,8 +85,8 @@ function findNativeOfficeHostExe() {
   return fs.existsSync(binPath) ? binPath : null;
 }
 
-function probePythonForPdf() {
-  const candidates = process.platform === 'win32'
+function pythonCandidates() {
+  return process.platform === 'win32'
     ? [
         { cmd: 'python', prefixArgs: [] },
         { cmd: 'py', prefixArgs: ['-3'] },
@@ -93,70 +96,58 @@ function probePythonForPdf() {
         { cmd: 'python3', prefixArgs: [] },
         { cmd: 'python', prefixArgs: [] },
       ];
-  for (const c of candidates) {
-    try {
-      const r = cp.spawnSync(
-        c.cmd,
-        [...c.prefixArgs, '-c', 'import importlib.util as u; print("ok" if (u.find_spec("pymupdf") or u.find_spec("fitz") or u.find_spec("pypdfium2")) else "no")'],
-        { encoding: 'utf8', timeout: 4000, windowsHide: true }
-      );
-      if (r.status === 0 && String(r.stdout || '').trim() === 'ok') {
-        return c;
-      }
-    } catch {}
-  }
-  return null;
 }
 
-class PythonPdfWorker {
-  constructor(pythonSpec) {
-    this.pythonSpec = pythonSpec;
+// Persistent warm Windows Office COM PDF-export daemon (zero cold start across previews).
+class OfficeExportDaemon {
+  constructor(kind) {
+    this.kind = kind;
     this.proc = null;
-    this.engine = null;
     this.readyPromise = null;
     this.buf = '';
     this.nextId = 1;
     this.pending = new Map();
     this.idleTimer = null;
+    this.disposed = false;
   }
 
   _touchIdle() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => {
       this.stop().catch(() => {});
-    }, WORKER_IDLE_MS);
+    }, EXPORT_DAEMON_IDLE_MS);
     this.idleTimer.unref();
   }
 
   _start() {
+    if (this.disposed) return Promise.reject(new Error('Export daemon disposed'));
     if (this.proc && !this.proc.killed && this.readyPromise) {
       return this.readyPromise;
     }
+    const exe = findNativeOfficeHostExe();
+    if (!exe) return Promise.reject(new Error('office-host.exe not found'));
+
     this.buf = '';
     this.readyPromise = new Promise((resolve, reject) => {
-      const proc = cp.spawn(
-        this.pythonSpec.cmd,
-        [...this.pythonSpec.prefixArgs, '-u', PDF_RENDERER_SCRIPT],
-        {
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true,
-          env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
-        }
-      );
+      const proc = cp.spawn(exe, ['--export-daemon'], {
+        env: { ...process.env, DOCPANE_EXPORT_KIND: this.kind },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
       this.proc = proc;
       let settled = false;
       const startTimer = setTimeout(() => {
         if (!settled) {
           settled = true;
           try { proc.kill(); } catch {}
-          reject(new Error('PDF renderer worker timed out during startup'));
+          reject(new Error(`Office export daemon (${this.kind}) startup timed out`));
         }
-      }, 10000);
+      }, 25000);
       startTimer.unref();
 
       let stderrTail = '';
       proc.stderr.on('data', chunk => {
-        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-800);
+        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-600);
       });
 
       proc.stdout.on('data', chunk => {
@@ -172,20 +163,26 @@ class PythonPdfWorker {
             clearTimeout(startTimer);
             settled = true;
             if (msg.ready) {
-              this.engine = msg.engine || 'pymupdf';
               this._touchIdle();
-              resolve(this.engine);
+              resolve(true);
             } else {
-              reject(new Error(msg.error || 'PDF renderer worker failed to initialize'));
+              reject(new Error(msg.error || `Export daemon (${this.kind}) failed to initialize`));
             }
             continue;
           }
-          if (msg.id && this.pending.has(msg.id)) {
-            const p = this.pending.get(msg.id);
-            this.pending.delete(msg.id);
+          const reqId = String(msg.id || '');
+          if (reqId && this.pending.has(reqId)) {
+            const p = this.pending.get(reqId);
+            if (msg.partial) {
+              if (typeof p.onPartial === 'function') {
+                Promise.resolve(p.onPartial(msg.pdf, msg.ms)).catch(() => {});
+              }
+              continue;
+            }
+            this.pending.delete(reqId);
             clearTimeout(p.timer);
             if (msg.ok) p.resolve(msg);
-            else p.reject(new Error(msg.error || 'PDF renderer error'));
+            else p.reject(Object.assign(new Error(msg.error || 'Export daemon error'), { fatal: Boolean(msg.fatal) }));
           }
         }
       });
@@ -198,7 +195,10 @@ class PythonPdfWorker {
 
       proc.on('exit', code => {
         clearTimeout(startTimer);
-        const err = new Error(`PDF renderer worker exited (code ${code})${stderrTail ? `: ${stderrTail.trim()}` : ''}`);
+        const err = Object.assign(
+          new Error(`Office export daemon (${this.kind}) exited (code ${code})${stderrTail ? `: ${stderrTail.trim()}` : ''}`),
+          { fatal: true }
+        );
         if (!settled) { settled = true; reject(err); }
         this._rejectAll(err);
         if (this.proc === proc) {
@@ -216,6 +216,234 @@ class PythonPdfWorker {
       p.reject(err);
     }
     this.pending.clear();
+  }
+
+  warmup() {
+    if (this.disposed) return Promise.resolve(false);
+    return this._start().then(() => true).catch(() => false);
+  }
+
+  async exportPdf(inputPath, outputPath, { partialPath = null, partialTo = 0, onPartial = null, timeoutMs = 60000 } = {}) {
+    await this._start();
+    this._touchIdle();
+    const id = String(this.nextId++);
+    const line = (partialPath && partialTo > 0)
+      ? `export ${id} ${encodeUtf16Hex(inputPath)} ${encodeUtf16Hex(outputPath)} ${encodeUtf16Hex(partialPath)} ${partialTo}\n`
+      : `export ${id} ${encodeUtf16Hex(inputPath)} ${encodeUtf16Hex(outputPath)}\n`;
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        // Kill hung COM server so the next request gets a fresh instance.
+        this.stop().catch(() => {});
+        reject(new Error(`Office export daemon (${this.kind}) timed out (${Math.round(timeoutMs / 1000)}s)`));
+      }, timeoutMs);
+      timer.unref();
+      this.pending.set(id, { resolve, reject, timer, onPartial });
+      try {
+        this.proc.stdin.write(line);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(Object.assign(err, { fatal: true }));
+      }
+    });
+  }
+
+  async stop() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const proc = this.proc;
+    this.proc = null;
+    this.readyPromise = null;
+    if (!proc || proc.killed) return;
+    try {
+      proc.stdin.write('quit 0\n');
+      proc.stdin.end();
+    } catch {}
+    await new Promise(resolve => {
+      const t = setTimeout(() => {
+        try { proc.kill(); } catch {}
+        resolve();
+      }, 2500);
+      t.unref();
+      proc.once('exit', () => { clearTimeout(t); resolve(); });
+    });
+  }
+
+  async dispose() {
+    this.disposed = true;
+    await this.stop();
+  }
+}
+
+class PythonPdfWorker {
+  constructor() {
+    this.pythonSpec = null;
+    this.unavailable = false;
+    this.proc = null;
+    this.engine = null;
+    this.readyPromise = null;
+    this.buf = '';
+    this.nextId = 1;
+    this.pending = new Map();
+    this.idleTimer = null;
+    this.disposed = false;
+  }
+
+  _touchIdle() {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      this.stop().catch(() => {});
+    }, WORKER_IDLE_MS);
+    this.idleTimer.unref();
+  }
+
+  _spawnWithSpec(spec) {
+    return new Promise((resolve, reject) => {
+      const proc = cp.spawn(
+        spec.cmd,
+        [...spec.prefixArgs, '-u', PDF_RENDERER_SCRIPT],
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+        }
+      );
+      let buf = '';
+      let settled = false;
+      let stderrTail = '';
+      const startTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try { proc.kill(); } catch {}
+          reject(new Error('PDF renderer worker timed out during startup'));
+        }
+      }, 10000);
+      startTimer.unref();
+
+      proc.stderr.on('data', chunk => {
+        stderrTail = (stderrTail + chunk.toString('utf8')).slice(-800);
+      });
+
+      const onData = chunk => {
+        buf += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          let msg;
+          try { msg = JSON.parse(line); } catch { continue; }
+          if (!settled && typeof msg.ready === 'boolean') {
+            clearTimeout(startTimer);
+            settled = true;
+            if (msg.ready) {
+              proc.stdout.removeListener('data', onData);
+              resolve({ proc, engine: msg.engine || 'pymupdf', remainingBuf: buf });
+            } else {
+              try { proc.kill(); } catch {}
+              reject(new Error(msg.error || 'PDF renderer worker failed to initialize'));
+            }
+            return;
+          }
+        }
+      };
+      proc.stdout.on('data', onData);
+
+      proc.once('error', err => {
+        clearTimeout(startTimer);
+        if (!settled) { settled = true; reject(err); }
+      });
+
+      proc.once('exit', code => {
+        clearTimeout(startTimer);
+        if (!settled) {
+          settled = true;
+          reject(new Error(`PDF worker exited (${code})${stderrTail ? `: ${stderrTail.trim()}` : ''}`));
+        }
+      });
+    });
+  }
+
+  _start() {
+    if (this.disposed || this.unavailable) {
+      return Promise.reject(new Error('Python PDF engine unavailable'));
+    }
+    if (this.proc && !this.proc.killed && this.readyPromise) {
+      return this.readyPromise;
+    }
+    if (!fs.existsSync(PDF_RENDERER_SCRIPT)) {
+      this.unavailable = true;
+      return Promise.reject(new Error('pdf-renderer.py missing'));
+    }
+
+    this.readyPromise = (async () => {
+      const specs = this.pythonSpec ? [this.pythonSpec] : pythonCandidates();
+      let lastErr = null;
+      for (const spec of specs) {
+        try {
+          const { proc, engine, remainingBuf } = await this._spawnWithSpec(spec);
+          this.pythonSpec = spec;
+          this.proc = proc;
+          this.engine = engine;
+          this.buf = remainingBuf || '';
+          this._attachLiveListeners(proc);
+          this._touchIdle();
+          return engine;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!this.pythonSpec) this.unavailable = true;
+      this.readyPromise = null;
+      throw lastErr || new Error('No Python PDF engine available');
+    })();
+    return this.readyPromise;
+  }
+
+  _attachLiveListeners(proc) {
+    proc.stdout.on('data', chunk => {
+      this.buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = this.buf.indexOf('\n')) >= 0) {
+        const line = this.buf.slice(0, nl).trim();
+        this.buf = this.buf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id && this.pending.has(msg.id)) {
+          const p = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          clearTimeout(p.timer);
+          if (msg.ok) p.resolve(msg);
+          else p.reject(new Error(msg.error || 'PDF renderer error'));
+        }
+      }
+    });
+    proc.on('exit', code => {
+      const err = new Error(`PDF renderer worker exited (code ${code})`);
+      this._rejectAll(err);
+      if (this.proc === proc) {
+        this.proc = null;
+        this.readyPromise = null;
+      }
+    });
+  }
+
+  _rejectAll(err) {
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  warmup() {
+    if (this.disposed || this.unavailable) return Promise.resolve(false);
+    return this._start().then(() => true).catch(() => false);
   }
 
   async request(payload, timeoutMs = 20000) {
@@ -261,6 +489,11 @@ class PythonPdfWorker {
       proc.once('exit', () => { clearTimeout(t); resolve(); });
     });
   }
+
+  async dispose() {
+    this.disposed = true;
+    await this.stop();
+  }
 }
 
 export class PreviewManager {
@@ -274,12 +507,44 @@ export class PreviewManager {
     this.inFlightPages = new Map(); // `${previewId}:${page}:${dpi}` -> Promise<string>
     this._exportTail = Promise.resolve();
 
-    this._pythonSpec = undefined; // lazy probed
-    this._pyWorker = null;
+    this._pyWorker = new PythonPdfWorker();
+    this._daemons = new Map(); // 'word' | 'excel' -> OfficeExportDaemon
+    this._warmupTimers = [];
     this._popplerBin = undefined;
     this._pdfinfoBin = undefined;
 
     this._pruneOldPreviews();
+  }
+
+  _getExportDaemon(kind) {
+    if (process.platform !== 'win32' || (kind !== 'word' && kind !== 'excel')) return null;
+    if (!findNativeOfficeHostExe()) return null;
+    let d = this._daemons.get(kind);
+    if (!d) {
+      d = new OfficeExportDaemon(kind);
+      this._daemons.set(kind, d);
+    }
+    return d;
+  }
+
+  // Background non-blocking warmup of Python PDF rasterizer + Word COM export daemon so
+  // clicking any .docx renders page 1 in ~0.8s instead of waiting for cold Office/Python startup.
+  warmup() {
+    if (process.env.DOCPANE_NO_WARMUP === '1') return;
+    const tPy = setTimeout(() => {
+      this._pyWorker.warmup().catch(() => {});
+    }, 250);
+    tPy.unref();
+    this._warmupTimers.push(tPy);
+
+    if (process.platform === 'win32' && findNativeOfficeHostExe() && this.broker?.probe?.word) {
+      const tWord = setTimeout(() => {
+        const d = this._getExportDaemon('word');
+        if (d) d.warmup().catch(() => {});
+      }, 1000);
+      tWord.unref();
+      this._warmupTimers.push(tWord);
+    }
   }
 
   _pruneOldPreviews() {
@@ -298,15 +563,13 @@ export class PreviewManager {
     } catch {}
   }
 
-  _getPythonWorker() {
-    if (this._pythonSpec === undefined) {
-      this._pythonSpec = fs.existsSync(PDF_RENDERER_SCRIPT) ? probePythonForPdf() : null;
+  async _tryPythonRequest(payload, timeoutMs = 20000) {
+    if (this._pyWorker.unavailable || this._pyWorker.disposed) return null;
+    try {
+      return await this._pyWorker.request(payload, timeoutMs);
+    } catch {
+      return null;
     }
-    if (!this._pythonSpec) return null;
-    if (!this._pyWorker) {
-      this._pyWorker = new PythonPdfWorker(this._pythonSpec);
-    }
-    return this._pyWorker;
   }
 
   _getPoppler() {
@@ -334,7 +597,7 @@ export class PreviewManager {
       size: job.size || 0,
       mtime: job.mtime || null,
       isBlob: Boolean(job.isBlob),
-      status: job.status, // 'rendering' | 'ready' | 'error'
+      status: job.status, // 'rendering' | 'partial' | 'ready' | 'error'
       stage: job.stage || job.status,
       pageCount: job.pageCount || 0,
       pages: job.pages || [],
@@ -351,7 +614,6 @@ export class PreviewManager {
     if (!/^[a-z0-9_-]{8,48}$/i.test(id)) return null;
     let job = this.jobs.get(id);
     if (job) return job;
-    // Hydrate from disk cache if server restarted while UI kept a previewId.
     const dir = path.join(this.previewsRoot, id);
     const metaPath = path.join(dir, 'meta.json');
     const pdfPath = path.join(dir, 'document.pdf');
@@ -362,10 +624,12 @@ export class PreviewManager {
           ...meta,
           dir,
           pdfPath,
+          activePdfPath: pdfPath,
           status: 'ready',
           stage: 'ready',
           error: null,
           promise: Promise.resolve(),
+          firstReadyPromise: Promise.resolve(),
           updatedAt: Date.now(),
         };
         this.jobs.set(id, job);
@@ -381,7 +645,7 @@ export class PreviewManager {
     return this._publicJob(job);
   }
 
-  async _convertViaOfficeHost(kind, inputCopyPath, outputPdfPath) {
+  async _convertViaOfficeHostOnce(kind, inputCopyPath, outputPdfPath) {
     const exe = findNativeOfficeHostExe();
     if (!exe) return false;
     return new Promise((resolve, reject) => {
@@ -460,10 +724,9 @@ export class PreviewManager {
     return true;
   }
 
-  async _convertSourceToPdf(kind, sourceCopyPath, pdfPath, { liveBroker = false } = {}) {
+  async _convertSourceToPdf(kind, sourceCopyPath, pdfPath, { liveBroker = false, partialPath = null, partialTo = 0, onPartial = null } = {}) {
     const tmpPdf = `${pdfPath}.${process.pid}.${Date.now()}.tmp.pdf`;
     try {
-      // If requested from the currently active live session, export straight from live COM/UNO.
       if (liveBroker && this.broker?.active && this.broker?.native && !this.broker.native.exited) {
         const res = await this.broker.exportPdf(tmpPdf);
         if (res?.exported && fs.existsSync(tmpPdf) && fs.statSync(tmpPdf).size > 0) {
@@ -473,9 +736,28 @@ export class PreviewManager {
       }
 
       let primaryErr = null;
+      const daemon = this._getExportDaemon(kind);
+      if (daemon) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            await daemon.exportPdf(sourceCopyPath, pdfPath, { partialPath, partialTo, onPartial });
+            if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 0) {
+              return 'ms-office-daemon';
+            }
+          } catch (err) {
+            primaryErr = err;
+            if (err?.fatal && attempt === 0) {
+              await daemon.stop().catch(() => {});
+              continue;
+            }
+            break;
+          }
+        }
+      }
+
       if (process.platform === 'win32' && findNativeOfficeHostExe()) {
         try {
-          const ok = await this._convertViaOfficeHost(kind, sourceCopyPath, tmpPdf);
+          const ok = await this._convertViaOfficeHostOnce(kind, sourceCopyPath, tmpPdf);
           if (ok) {
             await fsp.rename(tmpPdf, pdfPath);
             return 'ms-office-com';
@@ -505,14 +787,13 @@ export class PreviewManager {
   }
 
   async _inspectPdf(pdfPath) {
-    const py = this._getPythonWorker();
-    if (py) {
-      const res = await py.request({ cmd: 'info', pdf: pdfPath }, 20000);
+    const pyRes = await this._tryPythonRequest({ cmd: 'info', pdf: pdfPath }, 20000);
+    if (pyRes) {
       return {
-        pageCount: res.pageCount || 0,
-        pages: Array.isArray(res.pages) ? res.pages : [],
-        hasTextLayer: Boolean(res.hasTextLayer),
-        engine: res.engine || 'pymupdf',
+        pageCount: pyRes.pageCount || 0,
+        pages: Array.isArray(pyRes.pages) ? pyRes.pages : [],
+        hasTextLayer: Boolean(pyRes.hasTextLayer),
+        engine: pyRes.engine || 'pymupdf',
       };
     }
 
@@ -564,9 +845,8 @@ export class PreviewManager {
   }
 
   async _renderPageToPng(pdfPath, pageNum, dpi, outPath) {
-    const py = this._getPythonWorker();
-    if (py) {
-      await py.request({ cmd: 'render', pdf: pdfPath, page: pageNum, dpi, outPath }, 25000);
+    const pyRes = await this._tryPythonRequest({ cmd: 'render', pdf: pdfPath, page: pageNum, dpi, outPath }, 25000);
+    if (pyRes) {
       return outPath;
     }
 
@@ -631,6 +911,25 @@ export class PreviewManager {
     }
 
     throw makeError('NO_PDF_ENGINE', 'No PDF rasterizer found.', 503);
+  }
+
+  async _prewarmFirstPage(job, pdfPath) {
+    if (!job || !pdfPath || !fs.existsSync(pdfPath) || job.pageCount < 1) return;
+    const pagesDir = path.join(job.dir, 'pages');
+    const outPng = path.join(pagesDir, 'p1_150.png');
+    if (!fs.existsSync(outPng)) {
+      await this._renderPageToPng(pdfPath, 1, 150, outPng).catch(() => {});
+    }
+    if (job.hasTextLayer) {
+      const textPath = path.join(pagesDir, 't1.json');
+      if (!fs.existsSync(textPath)) {
+        const res = await this._tryPythonRequest({ cmd: 'text', pdf: pdfPath, page: 1 }, 10000);
+        if (res) {
+          await fsp.mkdir(pagesDir, { recursive: true }).catch(() => {});
+          await fsp.writeFile(textPath, JSON.stringify({ page: 1, lines: Array.isArray(res.lines) ? res.lines : [] })).catch(() => {});
+        }
+      }
+    }
   }
 
   async preparePreview(filePath, { waitReadyMs = 4500, force = false, live = false } = {}) {
@@ -726,14 +1025,15 @@ export class PreviewManager {
   }) {
     const dir = path.join(this.previewsRoot, previewId);
     const pdfPath = path.join(dir, 'document.pdf');
+    const partialPath = path.join(dir, 'partial.pdf');
     const metaPath = path.join(dir, 'meta.json');
 
     if (!force) {
       const existing = this.jobs.get(previewId);
-      if (existing && (existing.status === 'ready' || existing.status === 'rendering')) {
+      if (existing && (existing.status === 'ready' || existing.status === 'partial' || existing.status === 'rendering')) {
         if (existing.status === 'rendering' && waitReadyMs > 0) {
           await Promise.race([
-            existing.promise.catch(() => {}),
+            existing.firstReadyPromise.catch(() => {}),
             new Promise(r => setTimeout(r, waitReadyMs)),
           ]);
         }
@@ -749,10 +1049,12 @@ export class PreviewManager {
               path: publicPath,
               dir,
               pdfPath,
+              activePdfPath: pdfPath,
               status: 'ready',
               stage: 'ready',
               error: null,
               promise: Promise.resolve(),
+              firstReadyPromise: Promise.resolve(),
               updatedAt: Date.now(),
             };
             this.jobs.set(previewId, hydrated);
@@ -763,6 +1065,9 @@ export class PreviewManager {
     }
 
     await fsp.mkdir(dir, { recursive: true });
+    let resolveFirstReady;
+    const firstReadyPromise = new Promise(resolve => { resolveFirstReady = resolve; });
+
     const job = {
       previewId,
       path: publicPath,
@@ -775,6 +1080,7 @@ export class PreviewManager {
       isBlob: Boolean(isBlob),
       dir,
       pdfPath,
+      activePdfPath: null,
       status: 'rendering',
       stage: 'converting',
       pageCount: 0,
@@ -783,29 +1089,70 @@ export class PreviewManager {
       engine: null,
       error: null,
       updatedAt: Date.now(),
+      firstReadyPromise,
       promise: null,
     };
     this.jobs.set(previewId, job);
 
+    // Kick off Python PDF worker warmup in parallel with Word COM conversion so zero time is wasted sequentially.
+    this._pyWorker.warmup().catch(() => {});
+
+    const usePartial = Boolean(
+      kind === 'word' &&
+      !liveBroker &&
+      size >= PARTIAL_MIN_FILE_BYTES &&
+      process.platform === 'win32' &&
+      findNativeOfficeHostExe()
+    );
+
     job.promise = this._serialExport(async () => {
-      const srcCopy = path.join(dir, `src.${extension}`);
+      const srcCopy = isBlob ? sourcePath : path.join(dir, `src.${extension}`);
       try {
         if (force) {
           await fsp.rm(path.join(dir, 'pages'), { recursive: true, force: true }).catch(() => {});
-          if (this._pyWorker) {
-            await this._pyWorker.request({ cmd: 'close', pdf: pdfPath }, 3000).catch(() => {});
-          }
+          await this._tryPythonRequest({ cmd: 'close', pdf: pdfPath }, 3000);
+          await this._tryPythonRequest({ cmd: 'close', pdf: partialPath }, 3000);
         }
-        if (!liveBroker) {
+        if (!liveBroker && !isBlob) {
           await fsp.copyFile(sourcePath, srcCopy);
         }
         job.stage = 'converting';
         job.updatedAt = Date.now();
-        await this._convertSourceToPdf(kind, liveBroker ? sourcePath : srcCopy, pdfPath, { liveBroker });
+
+        let partialHandled = false;
+        const onPartial = usePartial
+          ? async (pPdf) => {
+              if (partialHandled || !pPdf || !fs.existsSync(pPdf)) return;
+              partialHandled = true;
+              try {
+                const info = await this._inspectPdf(pPdf);
+                if (info.pageCount > 0 && job.status === 'rendering') {
+                  job.activePdfPath = pPdf;
+                  job.pageCount = info.pageCount;
+                  job.pages = info.pages;
+                  job.hasTextLayer = info.hasTextLayer;
+                  job.engine = info.engine;
+                  job.status = 'partial';
+                  job.stage = 'partial';
+                  job.updatedAt = Date.now();
+                  await this._prewarmFirstPage(job, pPdf);
+                  resolveFirstReady();
+                }
+              } catch {}
+            }
+          : null;
+
+        await this._convertSourceToPdf(kind, liveBroker ? sourcePath : srcCopy, pdfPath, {
+          liveBroker,
+          partialPath: usePartial ? partialPath : null,
+          partialTo: usePartial ? 1 : 0,
+          onPartial,
+        });
 
         job.stage = 'inspecting';
         job.updatedAt = Date.now();
         const info = await this._inspectPdf(pdfPath);
+        job.activePdfPath = pdfPath;
         job.pageCount = info.pageCount;
         job.pages = info.pages;
         job.hasTextLayer = info.hasTextLayer;
@@ -814,6 +1161,10 @@ export class PreviewManager {
         job.stage = 'ready';
         job.error = null;
         job.updatedAt = Date.now();
+
+        if (!partialHandled) {
+          await this._prewarmFirstPage(job, pdfPath);
+        }
 
         const persist = {
           previewId: job.previewId,
@@ -833,13 +1184,19 @@ export class PreviewManager {
         const tmpMeta = `${metaPath}.tmp`;
         await fsp.writeFile(tmpMeta, JSON.stringify(persist, null, 2));
         await fsp.rename(tmpMeta, metaPath);
+
+        if (fs.existsSync(partialPath)) {
+          await this._tryPythonRequest({ cmd: 'close', pdf: partialPath }, 3000);
+          await fsp.unlink(partialPath).catch(() => {});
+        }
       } catch (err) {
         job.status = 'error';
         job.stage = 'error';
         job.error = err?.message || String(err);
         job.updatedAt = Date.now();
       } finally {
-        if (!isBlob) {
+        resolveFirstReady();
+        if (!isBlob && !liveBroker) {
           await fsp.unlink(srcCopy).catch(() => {});
         }
       }
@@ -847,7 +1204,7 @@ export class PreviewManager {
 
     if (waitReadyMs > 0) {
       await Promise.race([
-        job.promise.catch(() => {}),
+        job.firstReadyPromise.catch(() => {}),
         new Promise(r => setTimeout(r, waitReadyMs)),
       ]);
     }
@@ -857,24 +1214,33 @@ export class PreviewManager {
   async getPagePngPath(previewId, pageNum, rawDpi = 150) {
     const job = this.getJob(previewId);
     if (!job) throw makeError('NOT_FOUND', 'Preview not found', 404);
+    const page = Number(pageNum);
+    if (!Number.isInteger(page) || page < 1) {
+      throw makeError('RANGE', `Invalid page number: ${pageNum}`, 400);
+    }
+
     if (job.status === 'rendering') {
+      await job.firstReadyPromise;
+    }
+    if (job.status === 'partial' && page > job.pageCount) {
       await job.promise;
     }
-    if (job.status !== 'ready' || !fs.existsSync(job.pdfPath)) {
+    if ((job.status !== 'ready' && job.status !== 'partial') || !job.activePdfPath || !fs.existsSync(job.activePdfPath)) {
       throw makeError('NOT_READY', job.error || 'Preview PDF is not ready', 409);
     }
-    const page = Number(pageNum);
-    if (!Number.isInteger(page) || page < 1 || page > job.pageCount) {
+    if (page > job.pageCount) {
       throw makeError('RANGE', `Page ${pageNum} out of range (1..${job.pageCount})`, 400);
     }
+
     const dpi = snapDpi(rawDpi);
     const pagesDir = path.join(job.dir, 'pages');
     const outPath = path.join(pagesDir, `p${page}_${dpi}.png`);
     if (fs.existsSync(outPath)) return outPath;
 
+    const pdfForRender = (job.status === 'ready' && fs.existsSync(job.pdfPath)) ? job.pdfPath : job.activePdfPath;
     const key = `${previewId}:${page}:${dpi}`;
     if (!this.inFlightPages.has(key)) {
-      const p = this._renderPageToPng(job.pdfPath, page, dpi, outPath)
+      const p = this._renderPageToPng(pdfForRender, page, dpi, outPath)
         .finally(() => this.inFlightPages.delete(key));
       this.inFlightPages.set(key, p);
     }
@@ -884,12 +1250,16 @@ export class PreviewManager {
   async getPageText(previewId, pageNum) {
     const job = this.getJob(previewId);
     if (!job) throw makeError('NOT_FOUND', 'Preview not found', 404);
-    if (job.status === 'rendering') await job.promise;
-    if (job.status !== 'ready' || !fs.existsSync(job.pdfPath)) {
+    const page = Number(pageNum);
+    if (!Number.isInteger(page) || page < 1) {
+      throw makeError('RANGE', `Invalid page number: ${pageNum}`, 400);
+    }
+    if (job.status === 'rendering') await job.firstReadyPromise;
+    if (job.status === 'partial' && page > job.pageCount) await job.promise;
+    if ((job.status !== 'ready' && job.status !== 'partial') || !job.activePdfPath || !fs.existsSync(job.activePdfPath)) {
       throw makeError('NOT_READY', job.error || 'Preview not ready', 409);
     }
-    const page = Number(pageNum);
-    if (!Number.isInteger(page) || page < 1 || page > job.pageCount) {
+    if (page > job.pageCount) {
       throw makeError('RANGE', `Page ${pageNum} out of range`, 400);
     }
     const pagesDir = path.join(job.dir, 'pages');
@@ -897,11 +1267,9 @@ export class PreviewManager {
     if (fs.existsSync(textPath)) {
       return JSON.parse(await fsp.readFile(textPath, 'utf8'));
     }
-    const py = this._getPythonWorker();
-    if (!py) {
-      return { page, lines: [] };
-    }
-    const res = await py.request({ cmd: 'text', pdf: job.pdfPath, page }, 15000);
+    const pdfForText = (job.status === 'ready' && fs.existsSync(job.pdfPath)) ? job.pdfPath : job.activePdfPath;
+    const res = await this._tryPythonRequest({ cmd: 'text', pdf: pdfForText, page }, 15000);
+    if (!res) return { page, lines: [] };
     const payload = { page, lines: Array.isArray(res.lines) ? res.lines : [] };
     await fsp.mkdir(pagesDir, { recursive: true });
     await fsp.writeFile(textPath, JSON.stringify(payload)).catch(() => {});
@@ -911,17 +1279,16 @@ export class PreviewManager {
   async search(previewId, query) {
     const job = this.getJob(previewId);
     if (!job) throw makeError('NOT_FOUND', 'Preview not found', 404);
-    if (job.status === 'rendering') await job.promise;
+    if (job.status === 'rendering' || job.status === 'partial') await job.promise;
     if (job.status !== 'ready' || !fs.existsSync(job.pdfPath)) {
       throw makeError('NOT_READY', job.error || 'Preview not ready', 409);
     }
     const q = String(query || '').trim();
     if (!q) return { query: '', total: 0, truncated: false, hits: [] };
-    const py = this._getPythonWorker();
-    if (!py) {
+    const res = await this._tryPythonRequest({ cmd: 'search', pdf: job.pdfPath, query: q }, 20000);
+    if (!res) {
       return { query: q, total: 0, truncated: false, hits: [], unsupported: true };
     }
-    const res = await py.request({ cmd: 'search', pdf: job.pdfPath, query: q }, 20000);
     return {
       query: q,
       total: res.total || 0,
@@ -933,7 +1300,7 @@ export class PreviewManager {
   async exportPreviewPdf(previewId, outputPath = null) {
     const job = this.getJob(previewId);
     if (!job) throw makeError('NOT_FOUND', 'Preview not found', 404);
-    if (job.status === 'rendering') await job.promise;
+    if (job.status === 'rendering' || job.status === 'partial') await job.promise;
     if (job.status !== 'ready' || !fs.existsSync(job.pdfPath)) {
       throw makeError('NOT_READY', job.error || 'Preview PDF not ready', 409);
     }
@@ -954,9 +1321,13 @@ export class PreviewManager {
   }
 
   async dispose() {
-    if (this._pyWorker) {
-      await this._pyWorker.stop().catch(() => {});
-      this._pyWorker = null;
+    for (const t of this._warmupTimers) clearTimeout(t);
+    this._warmupTimers = [];
+    const stops = [this._pyWorker.dispose().catch(() => {})];
+    for (const d of this._daemons.values()) {
+      stops.push(d.dispose().catch(() => {}));
     }
+    this._daemons.clear();
+    await Promise.all(stops);
   }
 }
