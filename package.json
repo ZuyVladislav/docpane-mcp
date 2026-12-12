@@ -3,6 +3,32 @@
   "version": "0.5.0",
   "description": "Cross-platform MCP & MCP App bridge with DOM preview and live desktop co-editing for .docx, .doc, .xlsx, and .pptx files.",
   "license": "Apache-2.0",
+  "author": "Vladislav Zyuzin",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZuyVladislav/docpane-mcp.git"
+  },
+  "homepage": "https://github.com/ZuyVladislav/docpane-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/ZuyVladislav/docpane-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-app",
+    "sep-1865",
+    "antigravity",
+    "docx",
+    "xlsx",
+    "pptx",
+    "word",
+    "excel",
+    "powerpoint",
+    "libreoffice",
+    "side-pane"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "type": "module",
   "bin": {
     "docpane-mcp": "./src/server.mjs"
