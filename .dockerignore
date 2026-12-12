@@ -1,0 +1,11 @@
+.git
+.github
+node_modules
+dist
+bin
+tmp
+.data
+*.log
+*.jsonl
+*.obj
+*.pdb

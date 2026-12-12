@@ -7,6 +7,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Protocol: MCP & SEP-1865](https://img.shields.io/badge/Protocol-MCP%20%2B%20SEP--1865-2563EB.svg)](#architecture)
 [![Node.js: >=20](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](#requirements)
+[![docpane-mcp MCP server on Glama](https://glama.ai/mcp/servers/ZuyVladislav/docpane-mcp/badges/score.svg)](https://glama.ai/mcp/servers/ZuyVladislav/docpane-mcp)
 
 > **Trademark notice:** DocPane MCP is an independent open-source project. It does not bundle, modify, or redistribute third-party office software. Microsoft, Word, Excel, and PowerPoint are trademarks of Microsoft Corporation. LibreOffice is a trademark of The Document Foundation.
 
