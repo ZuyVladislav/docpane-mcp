@@ -6,6 +6,8 @@ dist/
 *.log
 *.jsonl
 *.md
+!README.md
+!README.ru.md
 .data/
 .codex/
 .claude/
