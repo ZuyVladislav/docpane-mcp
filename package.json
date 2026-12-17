@@ -24,6 +24,7 @@
     "excel",
     "powerpoint",
     "libreoffice",
+    "oxdocx",
     "side-pane"
   ],
   "engines": {
@@ -38,7 +39,7 @@
     "build:native": "node native/build.mjs",
     "build": "npm run build:ui && npm run build:native",
     "start": "node src/server.mjs",
-    "test": "node --test tests/test_broker.mjs tests/test_mcp_protocol.mjs"
+    "test": "node --test tests/test_broker.mjs tests/test_mcp_protocol.mjs tests/test_oxdocx_backend.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.0.4",
