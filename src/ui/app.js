@@ -1322,6 +1322,13 @@ function render() {
 
     const p = state.probe || {};
     el.probes.innerHTML = '';
+    if (p.oxdocx?.available) {
+      const oxPill = document.createElement('span');
+      oxPill.className = 'pill ok';
+      oxPill.textContent = p.oxdocx.version ? `OxDocx ${p.oxdocx.version} ✓` : 'OxDocx ✓';
+      oxPill.title = `Native headless .docx preview & PDF engine (${p.oxdocx.binary || 'detected'})`;
+      el.probes.appendChild(oxPill);
+    }
     for (const [label, val] of [['DOCX / DOC', p.word], ['XLSX', p.excel], ['PPTX', p.powerpoint]]) {
       const pill = document.createElement('span');
       pill.className = 'pill ' + (val ? 'ok' : 'no');
@@ -1331,9 +1338,11 @@ function render() {
     }
     if (p.reason && !p.supported) {
       const warn = document.createElement('div');
-      warn.style.color = 'var(--danger)';
+      warn.style.color = p.oxdocx?.available ? 'var(--muted, #64748b)' : 'var(--danger)';
       warn.style.marginTop = '6px';
-      warn.textContent = p.reason;
+      warn.textContent = p.oxdocx?.available
+        ? 'Instant .docx preview & PDF export are powered by OxDocx. Install Microsoft Office or LibreOffice for live editing or .doc/.xlsx/.pptx.'
+        : p.reason;
       el.probes.appendChild(warn);
     }
 

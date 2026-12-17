@@ -246,15 +246,19 @@ export function createDocPaneServer({ dataDir, brokerOptions = {} } = {}) {
     'docpane_status',
     {
       title: 'DocPane Status',
-      description: 'Return status and statistics of the currently open desktop document (file path, dirty flag, pages/tables/equations/sheets/slides, and detected local desktop editors).',
+      description: 'Return status and statistics of the currently open desktop document (file path, dirty flag, pages/tables/equations/sheets/slides), detected local desktop editors, OxDocx availability/version, and active .docx engine.',
       inputSchema: {},
     },
     async () => {
       try {
         const st = await broker.status();
+        const oxLabel = st.oxdocx?.available
+          ? `oxdocx ${st.oxdocx.version || 'available'} (${st.oxdocx.source || 'detected'})`
+          : 'oxdocx unavailable';
+        const engineSummary = `DOCX engine: ${st.docxEngine || 'none'} (${oxLabel})`;
         const text = st.open
-          ? `Open: ${st.name} (${st.kind}), dirty=${st.dirty}, mode=${st.displayMode}. Stats: ${JSON.stringify(st.stats || {})}`
-          : `No document is currently open. Detected local desktop editors: ${JSON.stringify(st.probe)}`;
+          ? `Open: ${st.name} (${st.kind}), dirty=${st.dirty}, mode=${st.displayMode}. ${engineSummary}. Stats: ${JSON.stringify(st.stats || {})}`
+          : `No document is currently open. ${engineSummary}. Detected local backends: ${JSON.stringify(st.probe)}`;
         return okResult(text, st);
       } catch (err) {
         return errResult(err);
@@ -644,16 +648,35 @@ export function createDocPaneServer({ dataDir, brokerOptions = {} } = {}) {
   server.registerTool(
     'docpane_export_pdf',
     {
-      title: 'Export Open Document to PDF',
-      description: 'Export the document currently open in DocPane to PDF. Interactive single-document sessions only.',
+      title: 'Export Document to PDF',
+      description:
+        'Export the currently open document—or a local file passed via "path"—to PDF. For .docx files, uses native headless OxDocx when available (zero MS Word/LibreOffice dependency, with optional PDF/A-2b and All Markup flags) and gracefully falls back to Office or LibreOffice.',
       inputSchema: {
-        output_path: z.string().optional(),
+        path: z.string().optional().describe('Optional path to a local .docx, .doc, .xlsx, or .pptx file to export directly without an open desktop session. Omit to export the currently open document.'),
+        output_path: z.string().optional().describe('Optional destination PDF path. Defaults to <source>.pdf next to the source document.'),
+        engine: z.enum(['auto', 'oxdocx', 'office', 'libreoffice']).optional().describe('PDF engine for .docx export (default: DOCPANE_DOCX_ENGINE or "auto").'),
+        pdfA: z.boolean().optional().describe('Export archival PDF/A-2b (ISO 19005-2) via OxDocx.'),
+        pdf_a: z.boolean().optional().describe('Alias for pdfA: export archival PDF/A-2b (ISO 19005-2) via OxDocx.'),
+        revisions: z.enum(['accept', 'reject', 'markup', 'markup-format']).optional().describe('Track Changes rendering mode via OxDocx (default: "accept"; use "markup" for All Markup).'),
+        comments: z.enum(['hide', 'inline', 'endnotes', 'margin']).optional().describe('Comment rendering mode via OxDocx (default: "hide"; use "margin" for Word-style margin callout cards).'),
+        evalFields: z.boolean().optional().describe('Refresh supported dynamic fields via OxDocx.'),
+        eval_fields: z.boolean().optional().describe('Alias for evalFields: refresh supported dynamic fields via OxDocx.'),
       },
     },
-    async ({ output_path } = {}) => {
+    async ({ path: filePath, output_path, engine, pdfA, pdf_a, revisions, comments, evalFields, eval_fields } = {}) => {
       try {
-        const res = await broker.exportPdf(output_path || null);
-        return okResult(`Exported PDF to "${res.pdfPath}" (${res.bytes} bytes).`, res);
+        const res = await broker.exportPdf({
+          filePath: filePath || null,
+          outputPath: output_path || null,
+          engine: engine || null,
+          pdfA: pdfA ?? pdf_a,
+          revisions,
+          comments,
+          evalFields: evalFields ?? eval_fields,
+        });
+        const timing = Number.isFinite(res.durationMs) ? `, ${res.durationMs}ms` : '';
+        const eng = res.engine ? `, engine=${res.engine}` : '';
+        return okResult(`Exported PDF to "${res.pdfPath}" (${res.bytes} bytes${eng}${timing}).`, res);
       } catch (err) {
         return errResult(err);
       }

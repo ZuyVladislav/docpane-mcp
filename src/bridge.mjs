@@ -126,7 +126,7 @@ export async function dispatchUiTool(broker, tool, args = {}) {
         force: Boolean(args.force),
       });
     case 'docpane_ui_export_pdf':
-      return broker.exportPdf(null);
+      return broker.exportPdf(args.output_path || null, args);
     case 'docpane_ui_close':
       return broker.close({ discard: Boolean(args.discard) });
     case 'docpane_ui_get_selection':

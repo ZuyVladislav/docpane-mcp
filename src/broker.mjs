@@ -5,6 +5,13 @@ import crypto from 'node:crypto';
 import cp from 'node:child_process';
 import { getFormat, SUPPORTED_EXTENSIONS } from './formats.mjs';
 import { NativeOfficeClient, encodeUtf16Hex, probeInstalledOffice } from './native-client.mjs';
+import {
+  convertDocxWithOxDocx,
+  hasOxDocxSpecificOptions,
+  probeOxDocx,
+  resolveActiveDocxEngine,
+  resolveDocxEngine,
+} from './oxdocx-backend.mjs';
 import { PreviewManager } from './preview.mjs';
 
 const MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MB
@@ -361,22 +368,48 @@ export class OfficeBroker {
     return null;
   }
 
-  _publicProbe() {
-    if (!this.probe) return {};
-    const { _launch, ...safe } = this.probe;
-    return safe;
+  _docxEngineStatus() {
+    return resolveActiveDocxEngine({
+      officeProbe: this.probe,
+      hasSoffice: Boolean(this.preview?.hasSoffice?.()),
+      hasNativeOfficeHost: Boolean(this.preview?.hasNativeOfficeHost?.()),
+    });
+  }
+
+  _publicProbe(engineStatus = null) {
+    const { _launch, ...safe } = this.probe || {};
+    const status = engineStatus || this._docxEngineStatus();
+    const ox = status.oxdocx;
+    return {
+      ...safe,
+      oxdocx: {
+        available: Boolean(ox.available),
+        version: ox.version || null,
+        binary: ox.binary || null,
+        source: ox.source || null,
+        ...(ox.reason ? { reason: ox.reason } : {}),
+      },
+      docxEngine: {
+        configured: status.configured,
+        active: status.active,
+      },
+    };
   }
 
   _publicState(stats = null) {
     const s = this.active;
     const uiAlive = this.lastHeartbeatAt > 0 && (Date.now() - this.lastHeartbeatAt < HEARTBEAT_HIDE_TIMEOUT_MS);
+    const engineStatus = this._docxEngineStatus();
+    const publicProbe = this._publicProbe(engineStatus);
     if (!s) {
       return {
         open: false,
         displayMode: this.displayMode,
         uiAlive,
         bridge: this.publicBridgeInfo(),
-        probe: this._publicProbe(),
+        docxEngine: engineStatus.active,
+        oxdocx: publicProbe.oxdocx,
+        probe: publicProbe,
         recent: this.recent.filter(p => fs.existsSync(p)),
       };
     }
@@ -395,6 +428,8 @@ export class OfficeBroker {
       displayMode: this.displayMode,
       uiAlive,
       bridge: this.publicBridgeInfo(),
+      docxEngine: engineStatus.active,
+      oxdocx: publicProbe.oxdocx,
       agent: {
         active: Boolean(this.agentActivity.active),
         stopped: Boolean(this.agentStopped),
@@ -402,7 +437,7 @@ export class OfficeBroker {
         step: this.agentActivity.step || 0,
       },
       stats: stats || s.lastStats || null,
-      probe: this._publicProbe(),
+      probe: publicProbe,
       recent: this.recent.filter(p => fs.existsSync(p)),
     };
   }
@@ -1571,21 +1606,151 @@ export class OfficeBroker {
     });
   }
 
-  exportPdf(outputPath = null) {
-    return this.serial(async () => {
-      const s = this.active;
-      if (!s || !this.native || this.native.exited) {
-        throw makeError('NO_DOCUMENT', 'No Office document is currently open.');
-      }
-      const target = outputPath
-        ? path.resolve(outputPath)
-        : path.join(path.dirname(s.source), `${path.basename(s.source, path.extname(s.source))}.pdf`);
-      const tempPdf = path.join(s.dir, `export-${Date.now()}.pdf`);
+  async _exportActiveNativePdf(target) {
+    const s = this.active;
+    if (!s || !this.native || this.native.exited) {
+      throw makeError('NO_DOCUMENT', 'No Office document is currently open.');
+    }
+    const tempPdf = path.join(s.dir, `export-${Date.now()}.pdf`);
+    try {
       await this.native.command('export-pdf', encodeUtf16Hex(tempPdf));
       await fsp.mkdir(path.dirname(target), { recursive: true });
       await fsp.copyFile(tempPdf, target);
       const st = await fsp.stat(target);
-      return { exported: true, pdfPath: target, bytes: st.size };
+      return { exported: true, pdfPath: target, bytes: st.size, engine: 'live-office' };
+    } finally {
+      await fsp.unlink(tempPdf).catch(() => {});
+    }
+  }
+
+  async exportPdf(outputPathOrOptions = null, extraOptions = {}) {
+    const rawOpts = (outputPathOrOptions && typeof outputPathOrOptions === 'object')
+      ? { ...outputPathOrOptions }
+      : { ...(extraOptions || {}), outputPath: outputPathOrOptions ?? extraOptions?.outputPath ?? extraOptions?.output_path ?? null };
+
+    const filePath = rawOpts.filePath ?? rawOpts.path ?? null;
+    const outputPath = rawOpts.outputPath ?? rawOpts.output_path ?? null;
+    const engine = rawOpts.engine ?? null;
+    const oxdocxOptions = {
+      pdfA: rawOpts.pdfA ?? rawOpts.pdf_a,
+      revisions: rawOpts.revisions,
+      comments: rawOpts.comments,
+      evalFields: rawOpts.evalFields ?? rawOpts.eval_fields,
+      pureRust: rawOpts.pureRust ?? rawOpts.pure_rust,
+      fontDir: rawOpts.fontDir,
+      fontDirs: rawOpts.fontDirs,
+      timeoutMs: rawOpts.timeoutMs,
+    };
+    const hasOxOpts = hasOxDocxSpecificOptions(oxdocxOptions);
+
+    // Direct headless export of a specific file path (works even with no desktop editor open or installed).
+    if (filePath && String(filePath).trim()) {
+      const resolved = path.resolve(String(filePath));
+      const fmt = getFormat(resolved);
+      if (!fmt) {
+        throw makeError('FORMAT', `Unsupported file format. Supported: ${SUPPORTED_EXTENSIONS.join(', ')}`);
+      }
+      const stat = await fsp.stat(resolved).catch(() => null);
+      if (!stat || !stat.isFile()) {
+        throw makeError('NOT_FOUND', `File not found: ${resolved}`);
+      }
+      const target = outputPath
+        ? path.resolve(outputPath)
+        : path.join(path.dirname(resolved), `${path.basename(resolved, path.extname(resolved))}.pdf`);
+
+      const effectiveEngine = fmt.extension === 'docx'
+        ? resolveDocxEngine(engine)
+        : (engine ? resolveDocxEngine(engine) : 'auto');
+
+      const isSameLiveDirty = Boolean(
+        this.active &&
+        this.native &&
+        !this.native.exited &&
+        this.active.dirty &&
+        this.active.source.toLowerCase() === resolved.toLowerCase()
+      );
+      if (isSameLiveDirty && !hasOxOpts && (effectiveEngine === 'auto' || effectiveEngine === 'office')) {
+        return this.serial(() => this._exportActiveNativePdf(target));
+      }
+
+      return this.preview.convertFileToPdf(resolved, target, {
+        engine: effectiveEngine,
+        oxdocxOptions,
+      });
+    }
+
+    // Export the currently open interactive document session.
+    return this.serial(async () => {
+      const s = this.active;
+      if (!s || !this.native || this.native.exited) {
+        throw makeError(
+          'NO_DOCUMENT',
+          'No Office document is currently open. Pass "path" to export a document directly (e.g. via OxDocx), or open a document first.'
+        );
+      }
+      const target = outputPath
+        ? path.resolve(outputPath)
+        : path.join(path.dirname(s.source), `${path.basename(s.source, path.extname(s.source))}.pdf`);
+
+      const isDocx = s.extension === 'docx';
+      const effectiveEngine = isDocx
+        ? resolveDocxEngine(engine)
+        : (engine ? resolveDocxEngine(engine) : 'auto');
+
+      if (!isDocx && effectiveEngine === 'oxdocx') {
+        throw makeError('UNSUPPORTED_ENGINE', `OxDocx only supports .docx files; active document is .${s.extension}.`);
+      }
+      if (!isDocx && hasOxOpts) {
+        throw makeError('INVALID_OPTION', 'OxDocx options (pdfA, revisions, comments, evalFields) are only supported for .docx documents.');
+      }
+      if (hasOxOpts && (effectiveEngine === 'office' || effectiveEngine === 'libreoffice')) {
+        throw makeError('INVALID_OPTION', `OxDocx options cannot be combined with engine="${effectiveEngine}".`);
+      }
+
+      if (!isDocx || effectiveEngine === 'office') {
+        return this._exportActiveNativePdf(target);
+      }
+
+      if (effectiveEngine === 'libreoffice') {
+        if (this.native.backend === 'libreoffice') {
+          return this._exportActiveNativePdf(target);
+        }
+        if (s.dirty) await this._snapshotActive();
+        return this.preview.convertFileToPdf(s.dirty ? s.recovery : s.source, target, { engine: 'libreoffice' });
+      }
+
+      if (effectiveEngine === 'oxdocx') {
+        if (s.dirty) await this._snapshotActive();
+        return convertDocxWithOxDocx(s.dirty ? s.recovery : s.source, target, oxdocxOptions);
+      }
+
+      // effectiveEngine === 'auto' for .docx
+      if (s.dirty && !hasOxOpts) {
+        // Preserve unsaved live co-editing changes via the open desktop editor.
+        return this._exportActiveNativePdf(target);
+      }
+
+      const ox = probeOxDocx();
+      if (ox.available) {
+        if (s.dirty) {
+          await this._snapshotActive();
+          return convertDocxWithOxDocx(s.recovery, target, { ...oxdocxOptions, probe: ox });
+        }
+        try {
+          return await convertDocxWithOxDocx(s.source, target, { ...oxdocxOptions, probe: ox });
+        } catch (err) {
+          if (hasOxOpts) throw err;
+          return this._exportActiveNativePdf(target);
+        }
+      }
+
+      if (hasOxOpts) {
+        throw makeError(
+          'OXDOCX_UNAVAILABLE',
+          ox.reason || 'Requested OxDocx options require the oxdocx binary, which was not found.'
+        );
+      }
+      return this._exportActiveNativePdf(target);
     });
   }
 
