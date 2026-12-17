@@ -18,7 +18,7 @@
 
 **DocPane MCP (`v0.5.0`)** объединяет быстрый веб-просмотр и живой нативный мост к вашему настольному офису полностью локально:
 
-- **Встроенный просмотрщик и DOM-превью:** конвертирует `.docx`, `.doc`, `.xlsx` и `.pptx` локально через Office COM или LibreOffice в кэшированный PDF и отдает быстрые ленивые PNG-страницы, текстовый слой и поиск по всему документу внутри IDE.
+- **Встроенный просмотрщик и DOM-превью:** конвертирует `.docx` нативно через headless **[OxDocx](https://github.com/ZuyVladislav/oxdocx)** (без MS Word и LibreOffice) с автоматическим fallback на Office COM или LibreOffice для `.doc`, `.xlsx`, `.pptx` и несохраненных живых правок. Отдает быстрые ленивые PNG-страницы, текстовый слой и поиск по всему документу внутри IDE.
 - **Живой мост к настольному редактору (в 1 клик из превью или через MCP):**
   - **Windows:** C++17 Win32/COM хост (`native/office-host.cpp`) для Microsoft Word, Excel и PowerPoint с автоматическим fallback на LibreOffice UNO. Пристыкованный режим использует `GWLP_HWNDPARENT` (без `WS_CHILD` / `SetParent`), сохраняя родную ленту Ribbon, формулы OMML и стек отмены `Ctrl+Z`.
   - **Linux:** Python LibreOffice UNO хост (`native/libreoffice-host.py`) для X11/XWayland и popout на Wayland.
@@ -35,10 +35,37 @@
 
 ---
 
+## Нативный режим для `.docx` с OxDocx (без MS Word и LibreOffice)
+
+DocPane MCP поддерживает нативный headless-движок **[OxDocx](https://github.com/ZuyVladislav/oxdocx)** (`src/oxdocx-backend.mjs`) для мгновенного предпросмотра `.docx` и экспорта PDF, включая архивный **PDF/A-2b** (`pdfA: true`) и режим **All Markup** с правками и комментариями на полях (`revisions: "markup"`, `comments: "margin"`), без установленных Microsoft Office и LibreOffice.
+
+### Маршрутизация движков (`DOCPANE_DOCX_ENGINE`)
+
+- **Автодетект бинарника:** проверяет `DOCPANE_OXDOCX_BIN` -> `OXDOCX_BIN` -> `oxdocx` / `oxdocx.exe` в `PATH` и кэширует результат проверки и версию (`oxdocx --version`).
+- **`auto` (по умолчанию):**
+  - Использует нативный `oxdocx` для предпросмотра `.docx` и экспорта PDF (как напрямую через `docpane_export_pdf({ path })`, так и для открытого файла без несохраненных правок) без запуска Word или LibreOffice.
+  - Автоматически переключается (graceful fallback) на Microsoft Office или LibreOffice, если `oxdocx` не найден, если открыт `.doc` / `.xlsx` / `.pptx` или если в открытом Word есть несохраненные live-правки.
+- **`oxdocx` / `office` / `libreoffice`:** принудительно выбирает движок для `.docx`.
+- **Диагностика:** `docpane_status` возвращает доступность и версию `oxdocx`, а также активный движок `.docx` (`docxEngine`, `probe.oxdocx`, `probe.docxEngine`).
+
+### Переменные окружения для OxDocx
+
+| Переменная | Назначение |
+| --- | --- |
+| `DOCPANE_DOCX_ENGINE` | Движок `.docx` превью и PDF: `auto` (по умолчанию), `oxdocx`, `office`, `libreoffice` |
+| `DOCPANE_OXDOCX_BIN` | Явный путь к бинарнику `oxdocx` (высший приоритет) |
+| `OXDOCX_BIN` | Путь к бинарнику `oxdocx` (проверяется до `PATH`) |
+| `DOCPANE_OXDOCX_TIMEOUT_MS` | Таймаут конвертации OxDocx в миллисекундах (по умолчанию `60000`) |
+| `DOCPANE_OXDOCX_PURE_RUST` | `1` для переносного режима `--pure-rust` без системных шрифтов Windows |
+| `DOCPANE_OXDOCX_FONT_DIR` | Опциональный каталог шрифтов для `--font-dir` |
+
+---
+
 ## Требования
 
 - **Node.js:** `20+`
-- **Локальный офисный пакет:**
+- **Для мгновенного превью и PDF из `.docx` без офиса (опционально, рекомендуется):** бинарник **[OxDocx](https://github.com/ZuyVladislav/oxdocx)** в `PATH` (или через `DOCPANE_OXDOCX_BIN` / `OXDOCX_BIN`).
+- **Для живого совместного редактирования и `.doc` / `.xlsx` / `.pptx`:**
   - **Windows:** Microsoft Office (`2016` / `2019` / `2021` / `2024` / `365`) или LibreOffice
   - **Linux:** `libreoffice-writer`, `libreoffice-calc`, `libreoffice-impress`, `python3-uno`
   - **macOS:** Microsoft Office для Mac или LibreOffice
@@ -76,10 +103,10 @@ npm test
 ### Основные MCP-инструменты
 
 - `docpane_card` - компактная кликабельная карточка документа прямо в чате
-- `docpane_open`, `docpane_status`, `docpane_close` - открытие (`docked` / `popout` / `hidden`), статус и безопасное закрытие с проверкой несохраненных правок
+- `docpane_open`, `docpane_status`, `docpane_close` - открытие (`docked` / `popout` / `hidden`), статус (включая версию `OxDocx` и активный движок `.docx`) и безопасное закрытие с проверкой несохраненных правок
 - `docpane_screenshot`, `docpane_inspect_ui`, `docpane_click_ui` - визуальный скриншот и работа с лентой Ribbon через UI Automation
 - `docpane_navigate`, `docpane_read_selection`, `docpane_read_content` - переходы к страницам/абзацам/ячейкам/слайдам, чтение выделения пользователя и живого содержимого
-- `docpane_apply_edit`, `docpane_batch`, `docpane_save`, `docpane_export_pdf` - живые правки с сохранением `Ctrl+Z`, пакеты до 30 шагов, атомарная запись с проверкой SHA-256 и экспорт в PDF
+- `docpane_apply_edit`, `docpane_batch`, `docpane_save`, `docpane_export_pdf` - живые правки с сохранением `Ctrl+Z`, пакеты до 30 шагов, атомарная запись с проверкой SHA-256 и экспорт в PDF (с поддержкой прямого `path` и флагов OxDocx: `engine`, `pdfA`, `revisions`, `comments`, `evalFields`)
 
 ## Лицензия
 

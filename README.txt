@@ -15,8 +15,10 @@ is a trademark of The Document Foundation.
 1. What it does
 ---------------
 - Native file viewer & side-pane DOM preview:
-  Converts documents locally via headless Office COM or LibreOffice to a
-  cached PDF and renders fast lazy PNG pages, selectable text layers, and
+  Converts .docx natively via headless OxDocx (https://github.com/ZuyVladislav/oxdocx)
+  with zero Microsoft Office or LibreOffice dependency, and falls back
+  automatically to headless Office COM or LibreOffice for .doc/.xlsx/.pptx or
+  unsaved live edits. Renders fast lazy PNG pages, selectable text layers, and
   full-document search directly inside the host webview with smooth browser
   zoom and scrolling.
 - Live desktop editor bridge (1 click from preview or via MCP tools):
@@ -73,11 +75,17 @@ Standard stdio MCP server entry:
   }
 
 Optional environment variables:
-- DOCPANE_BACKEND       auto (default), msoffice, libreoffice, macos-office
-- DOCPANE_DATA_DIR      session/preview cache directory (default: ~/.docpane-mcp)
-- DOCPANE_HOST_EXE      pin Windows docking to a specific host executable name
-- DOCPANE_SOFFICE_BIN   custom LibreOffice soffice binary path
-- DOCPANE_UNO_PYTHON    custom LibreOffice Python binary path
+- DOCPANE_DOCX_ENGINE        auto (default), oxdocx, office, libreoffice
+- DOCPANE_OXDOCX_BIN         explicit path to the oxdocx binary
+- OXDOCX_BIN                 fallback path to the oxdocx binary before PATH
+- DOCPANE_OXDOCX_TIMEOUT_MS  OxDocx conversion timeout in ms (default: 60000)
+- DOCPANE_OXDOCX_PURE_RUST   set to 1 for portable --pure-rust mode
+- DOCPANE_OXDOCX_FONT_DIR    optional font directory passed via --font-dir
+- DOCPANE_BACKEND            auto (default), msoffice, libreoffice, macos-office
+- DOCPANE_DATA_DIR           session/preview cache directory (default: ~/.docpane-mcp)
+- DOCPANE_HOST_EXE           pin Windows docking to a specific host executable name
+- DOCPANE_SOFFICE_BIN        custom LibreOffice soffice binary path
+- DOCPANE_UNO_PYTHON         custom LibreOffice Python binary path
 
 When installed as an IDE plugin with sidecar support (plugin.json,
 mcp_config.json, sidecars/pane/sidecar.json), the custom file viewer registers
@@ -100,7 +108,7 @@ Model & entrypoint tools:
 - docpane_apply_edit      Edit Word/Excel/PowerPoint content with undo support
 - docpane_batch           Run up to 30 ordered navigate/edit/click_ui steps
 - docpane_save            Atomic write back to disk with SHA-256 check
-- docpane_export_pdf      Export active document to PDF
+- docpane_export_pdf      Export active document (or local path) to PDF, with optional OxDocx flags (engine, pdfA, revisions, comments, evalFields)
 - docpane_close           Close session (guards unsaved edits unless discard=true)
 
 Internal UI tools (visibility: ["app"]):

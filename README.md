@@ -19,7 +19,7 @@ AI IDEs and MCP clients lack a fast side-by-side workspace for real Office docum
 
 **DocPane MCP (`v0.5.0`)** combines a smooth web preview with a native live desktop bridge running 100% locally:
 
-- **Native File Viewer & DOM Preview:** Converts `.docx`, `.doc`, `.xlsx`, and `.pptx` locally via headless Office COM or LibreOffice to a cached PDF, rendering lazy PNG pages, selectable text layers, and full-document search directly inside the host webview with smooth zoom and scrolling.
+- **Native File Viewer & DOM Preview:** Converts `.docx` natively via headless **[OxDocx](https://github.com/ZuyVladislav/oxdocx)** (zero MS Word or LibreOffice required) with automatic fallback to headless Office COM or LibreOffice for `.doc`, `.xlsx`, `.pptx`, or unsaved live edits. Renders lazy PNG pages, selectable text layers, and full-document search directly inside the host webview with smooth zoom and scrolling.
 - **Live Desktop Editor Bridge (1-Click from Preview or via MCP Tools):**
   - **Windows:** C++17 Win32/COM host (`native/office-host.cpp`) driving Microsoft Word, Excel, or PowerPoint with automatic LibreOffice UNO fallback. Borderless docked mode attaches via `GWLP_HWNDPARENT` (never `WS_CHILD` / `SetParent`) so the native Ribbon, OMML equations, and `Ctrl+Z` undo stack remain intact; standalone popout mode places a regular window beside the IDE or terminal.
   - **Linux:** Python LibreOffice UNO host (`native/libreoffice-host.py`) with X11/XWayland borderless overlay and Wayland popout fallback.
@@ -36,10 +36,41 @@ AI IDEs and MCP clients lack a fast side-by-side workspace for real Office docum
 
 ---
 
+## Native `.docx` Mode with OxDocx (Zero Word / LibreOffice)
+
+DocPane MCP integrates with **[OxDocx](https://github.com/ZuyVladislav/oxdocx)** (`src/oxdocx-backend.mjs`) for instant headless `.docx` preview and PDF export — including archival **PDF/A-2b** (`pdfA: true`) and **All Markup** Track Changes + Word-style margin comments (`revisions: "markup"`, `comments: "margin"`) — without installing Microsoft Office or LibreOffice.
+
+### How Engine Routing Works (`DOCPANE_DOCX_ENGINE`)
+
+- **Binary auto-detection:** Checks `DOCPANE_OXDOCX_BIN` -> `OXDOCX_BIN` -> `oxdocx` / `oxdocx.exe` on `PATH` and caches availability + version (`oxdocx --version`).
+- **`auto` (default):**
+  - Uses native `oxdocx` for `.docx` read-only previews and PDF exports (both direct `docpane_export_pdf({ path })` and clean open sessions) with zero Office startup overhead.
+  - Automatically falls back to Microsoft Office or LibreOffice when `oxdocx` is not installed, when handling `.doc` / `.xlsx` / `.pptx` files, or when an open `.docx` has unsaved live co-editing changes in Word.
+- **`oxdocx` / `office` / `libreoffice`:** Pins `.docx` preview and PDF export strictly to the chosen backend.
+- **Diagnostics:** `docpane_status` reports `oxdocx` availability, binary version, and the active `.docx` engine (`docxEngine`, `probe.oxdocx`, `probe.docxEngine`).
+
+```json
+{
+  "mcpServers": {
+    "docpane": {
+      "command": "node",
+      "args": ["/absolute/path/to/docpane-mcp/src/server.mjs"],
+      "env": {
+        "DOCPANE_DOCX_ENGINE": "auto",
+        "OXDOCX_BIN": "/usr/local/bin/oxdocx"
+      }
+    }
+  }
+}
+```
+
+---
+
 ## Requirements
 
 - **Node.js:** `20+`
-- **Installed local desktop office suite:**
+- **For instant `.docx` preview & PDF without Office (optional, recommended):** **[OxDocx](https://github.com/ZuyVladislav/oxdocx)** binary on `PATH` (or via `DOCPANE_OXDOCX_BIN` / `OXDOCX_BIN`).
+- **For live desktop co-editing and `.doc` / `.xlsx` / `.pptx`:**
   - **Windows:** Microsoft Office (`2016` / `2019` / `2021` / `2024` / `365`) or LibreOffice
   - **Linux:** `libreoffice-writer`, `libreoffice-calc`, `libreoffice-impress`, `python3-uno`
   - **macOS:** Microsoft Office for Mac or LibreOffice
@@ -79,7 +110,13 @@ Enable `"docpane-mcp": { "enabled": true }` under `"plugins"` in `~/.gemini/conf
 
 | Variable | Purpose |
 | --- | --- |
-| `DOCPANE_BACKEND` | `auto` (default), `msoffice`, `libreoffice`, `macos-office` |
+| `DOCPANE_DOCX_ENGINE` | `.docx` preview & PDF engine: `auto` (default), `oxdocx`, `office`, `libreoffice` |
+| `DOCPANE_OXDOCX_BIN` | Explicit path to the `oxdocx` binary (highest priority) |
+| `OXDOCX_BIN` | Fallback path to the `oxdocx` binary before searching `PATH` |
+| `DOCPANE_OXDOCX_TIMEOUT_MS` | OxDocx conversion timeout in milliseconds (default: `60000`) |
+| `DOCPANE_OXDOCX_PURE_RUST` | Set to `1` to pass `--pure-rust` to OxDocx (portable mode without Windows system fonts) |
+| `DOCPANE_OXDOCX_FONT_DIR` | Optional font directory passed to OxDocx via `--font-dir` |
+| `DOCPANE_BACKEND` | Live desktop editor backend: `auto` (default), `msoffice`, `libreoffice`, `macos-office` |
 | `DOCPANE_DATA_DIR` | Session and preview cache directory (default: `~/.docpane-mcp`) |
 | `DOCPANE_HOST_EXE` | Pin Windows docking to a specific host executable name |
 | `DOCPANE_SOFFICE_BIN` | Custom LibreOffice `soffice` binary path |
@@ -93,7 +130,7 @@ Enable `"docpane-mcp": { "enabled": true }` under `"plugins"` in `~/.gemini/conf
 | --- | --- |
 | `docpane_card` | Render a compact clickable document chip inline in chat |
 | `docpane_open` | Open a `.docx`, `.doc`, `.xlsx`, or `.pptx` file (`docked` / `popout` / `hidden`) or list workspace files |
-| `docpane_status` | Active document path, dirty flag, page/table/sheet/slide stats, and detected office suites |
+| `docpane_status` | Active document path, dirty flag, page/table/sheet/slide stats, OxDocx version, and active `.docx` engine |
 | `docpane_screenshot` | Capture PNG screenshot of the full editor window or document canvas (`area="document"`) |
 | `docpane_inspect_ui` | List visible Ribbon tabs, buttons, and UI controls via Windows UI Automation |
 | `docpane_click_ui` | Smoothly move the visual pointer and activate a Ribbon control by name or coordinates |
@@ -103,7 +140,7 @@ Enable `"docpane-mcp": { "enabled": true }` under `"plugins"` in `~/.gemini/conf
 | `docpane_apply_edit` | Live edit, format, table edit, comment, track changes, Excel range, or slide update with Undo support |
 | `docpane_batch` | Execute up to 30 ordered `navigate` / `edit` / `click_ui` / `sleep_ms` steps in one call |
 | `docpane_save` | Atomically save back to disk with SHA-256 external modification check |
-| `docpane_export_pdf` | Export the active document to PDF |
+| `docpane_export_pdf` | Export the active document (or a file passed via `path`) to PDF, with optional OxDocx flags (`engine`, `pdfA`, `revisions`, `comments`, `evalFields`) |
 | `docpane_close` | Close the session (guards unsaved edits unless `discard=true`) |
 
 *(Plus internal `ui://` app-only bridge tools with `visibility: ["app"]`.)*
